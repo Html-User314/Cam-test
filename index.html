@@ -1,0 +1,1935 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Webcam Document Scanner</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181b22; --text:#e8eaf0; --muted:#9aa3b2; --ok:#3ddc5a; --warn:#ffc400; --bad:#e04848; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #app { display:grid; grid-template-columns: 1fr 260px; grid-template-rows: auto 1fr auto; height:100%; }
+  header { grid-column: 1 / 3; display:flex; align-items:center; gap:14px; padding:10px 14px; background:var(--panel); border-bottom:1px solid #262a33; }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  .badge { padding:4px 10px; border-radius:999px; font-weight:600; font-size:13px; background:#2a2f3a; }
+  .badge.ok { background:rgba(61,220,90,.18); color:var(--ok); } .badge.warn { background:rgba(255,196,0,.18); color:var(--warn); }
+  .badge.bad { background:rgba(224,72,72,.18); color:var(--bad); } .badge.idle { color:var(--muted); }
+  #msg { flex:1; font-size:15px; }
+  #stage { position:relative; min-height:0; }
+  #view { width:100%; height:100%; display:block; cursor:crosshair; touch-action:none; }
+  aside { grid-row: 2 / 4; grid-column: 2; background:var(--panel); border-left:1px solid #262a33; padding:12px; overflow:auto; }
+  aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:6px 0 8px; }
+  #coverage { width:100%; background:#000; border-radius:6px; image-rendering:auto; }
+  #covText, #camInfo { color:var(--muted); font-size:13px; margin:6px 0; }
+  footer { display:flex; gap:10px; padding:10px 14px; background:var(--panel); border-top:1px solid #262a33; align-items:center; flex-wrap:wrap; }
+  button { background:#2b3140; color:var(--text); border:1px solid #3a4152; border-radius:8px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  button:hover { background:#343b4d; } button.primary { background:#2f6fed; border-color:#2f6fed; } button.rec { background:var(--bad); border-color:var(--bad); }
+  #debug { white-space:pre-wrap; font:12px/1.4 ui-monospace, Menlo, Consolas, monospace; color:var(--muted); }
+  label { color:var(--muted); font-size:13px; }
+  .help { color:var(--muted); font-size:13px; }
+  .help li { margin-bottom:4px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header><h1>Document scanner</h1><span id="badge" class="badge idle">Loading</span><span id="msg"></span></header>
+  <div id="stage"><canvas id="view"></canvas><video id="video" playsinline muted hidden></video></div>
+  <aside>
+    <h2>Page captured</h2>
+    <canvas id="coverage" width="220" height="285"></canvas>
+    <div id="covText"></div>
+    <div id="camInfo"></div>
+    <h2>How to scan</h2>
+    <ol class="help">
+      <li>Hold the page upright, whole page in view, and click it.</li>
+      <li>Check the yellow outline; drag corners to fix, then Start.</li>
+      <li>Move slowly. Bring the page close to capture detail.</li>
+      <li>The page can leave the frame. Bring it back with the same side facing the camera.</li>
+      <li>New document starts over.</li>
+    </ol>
+    <label><input type="checkbox" id="dbgToggle"> Show details</label>
+    <div id="debug"></div>
+  </aside>
+  <footer>
+    <button id="startBtn" class="primary" hidden>Start</button>
+    <button id="cancelBtn" hidden>Cancel</button>
+    <button id="newBtn">New document</button>
+    <button id="doneBtn">Done (save preview)</button>
+    <button id="recBtn">Record session</button>
+  </footer>
+</div>
+<script type="text/plain" id="worker-src">// ---------------------------------------------------------------------------
+// geom.js — homography math, plausibility checks, weighted fits (port of geom.py)
+// H is a Float64Array(9), row-major, mapping page -> frame.
+// Point lists are flat Float64Array [x0,y0,x1,y1,...].
+// ---------------------------------------------------------------------------
+const G = {};
+
+G.mul3 = (A, B) => {
+  const C = new Float64Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
+    C[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+  return C;
+};
+G.inv3 = (m) => {
+  const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+  const det = a * A + b * B + c * C;
+  const r = 1 / det;
+  return new Float64Array([A * r, -(b * i - c * h) * r, (b * f - c * e) * r,
+    B * r, (a * i - c * g) * r, -(a * f - c * d) * r,
+    C * r, -(a * h - b * g) * r, (a * e - b * d) * r]);
+};
+G.diag = (sx, sy) => new Float64Array([sx, 0, 0, 0, sy, 0, 0, 0, 1]);
+G.norm = (H) => { const s = 1 / H[8]; return H.map(v => v * s); };
+G.applyH = (H, pts) => {
+  const n = pts.length >> 1, out = new Float64Array(pts.length);
+  for (let k = 0; k < n; k++) {
+    const x = pts[2 * k], y = pts[2 * k + 1];
+    let w = H[6] * x + H[7] * y + H[8];
+    if (Math.abs(w) < 1e-12) w = 1e-12;
+    out[2 * k] = (H[0] * x + H[1] * y + H[2]) / w;
+    out[2 * k + 1] = (H[3] * x + H[4] * y + H[5]) / w;
+  }
+  return out;
+};
+G.pageCorners = (w, h) => new Float64Array([0, 0, w, 0, w, h, 0, h]);
+G.cross2 = (ax, ay, bx, by) => ax * by - ay * bx;
+G.quadConvex = (q) => {
+  let pos = 0, neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = i, b = (i + 1) % 4, c = (i + 2) % 4;
+    const s = G.cross2(q[2 * b] - q[2 * a], q[2 * b + 1] - q[2 * a + 1], q[2 * c] - q[2 * b], q[2 * c + 1] - q[2 * b + 1]);
+    if (s > 0) pos++; else if (s < 0) neg++;
+  }
+  return pos === 4 || neg === 4;
+};
+G.polyArea = (q) => {
+  let a = 0; const n = q.length >> 1;
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; a += q[2 * i] * q[2 * j + 1] - q[2 * j] * q[2 * i + 1]; }
+  return Math.abs(a) / 2;
+};
+G.jacobian = (H, x, y) => {
+  const u = H[0] * x + H[1] * y + H[2], v = H[3] * x + H[4] * y + H[5], z = H[6] * x + H[7] * y + H[8];
+  const z2 = z * z;
+  const J = [(H[0] * z - u * H[6]) / z2, (H[1] * z - u * H[7]) / z2, (H[3] * z - v * H[6]) / z2, (H[4] * z - v * H[7]) / z2];
+  return { det: J[0] * J[3] - J[1] * J[2], J };
+};
+G.svd2 = (J) => { // singular values of 2x2
+  const a = J[0], b = J[1], c = J[2], d = J[3];
+  const s1 = a * a + b * b + c * c + d * d, s2 = Math.sqrt((a * a + b * b - c * c - d * d) ** 2 + 4 * (a * c + b * d) ** 2);
+  return [Math.sqrt(Math.max((s1 + s2) / 2, 0)), Math.sqrt(Math.max((s1 - s2) / 2, 0))];
+};
+
+// Sutherland–Hodgman: clip convex polygon `subj` by convex polygon `clip` (both flat, CCW or CW)
+G.clipPoly = (subj, clip) => {
+  let out = Array.from(subj);
+  const n = clip.length >> 1;
+  // orientation of clip
+  let area = 0; for (let i = 0; i < n; i++) { const j = (i + 1) % n; area += clip[2 * i] * clip[2 * j + 1] - clip[2 * j] * clip[2 * i + 1]; }
+  const sgn = area >= 0 ? 1 : -1;
+  for (let i = 0; i < n && out.length >= 6; i++) {
+    const ax = clip[2 * i], ay = clip[2 * i + 1], bx = clip[2 * ((i + 1) % n)], by = clip[2 * ((i + 1) % n) + 1];
+    const inside = (x, y) => sgn * G.cross2(bx - ax, by - ay, x - ax, y - ay) >= 0;
+    const inp = out; out = [];
+    const m = inp.length >> 1;
+    for (let k = 0; k < m; k++) {
+      const px = inp[2 * k], py = inp[2 * k + 1], qx = inp[2 * ((k + 1) % m)], qy = inp[2 * ((k + 1) % m) + 1];
+      const pi = inside(px, py), qi = inside(qx, qy);
+      if (pi) out.push(px, py);
+      if (pi !== qi) {
+        const dx = qx - px, dy = qy - py, ex = bx - ax, ey = by - ay;
+        const den = G.cross2(dx, dy, ex, ey);
+        if (Math.abs(den) > 1e-12) { const t = G.cross2(ax - px, ay - py, ex, ey) / den; out.push(px + t * dx, py + t * dy); }
+      }
+    }
+  }
+  return new Float64Array(out);
+};
+
+G.plausible = (H, pw, ph, fw, fh, ref) => {
+  const c = G.pageCorners(pw, ph);
+  let neg = 0, pos = 0;
+  for (let k = 0; k < 4; k++) { const z = H[6] * c[2 * k] + H[7] * c[2 * k + 1] + H[8]; if (z <= 1e-9) neg++; else pos++; }
+  if (neg && pos) return [false, 'behind-camera'];
+  if (neg === 4) H = H.map(v => -v);
+  const q = G.applyH(H, c);
+  if (!G.quadConvex(q)) return [false, 'non-convex'];
+  const rx = ref ? ref[0] : pw / 2, ry = ref ? ref[1] : ph / 2;
+  const { det, J } = G.jacobian(H, rx, ry);
+  if (det <= 0) return [false, 'mirrored'];
+  const sv = G.svd2(J);
+  if (sv[1] < 1e-4 || sv[0] / Math.max(sv[1], 1e-9) > 6) return [false, 'too-oblique'];
+  const area = G.polyArea(q);
+  if (area < 0.002 * fw * fh) return [false, 'too-small'];
+  if (area > 400 * fw * fh) return [false, 'too-large'];
+  return [true, 'ok'];
+};
+
+G.visibleFraction = (H, pw, ph, fw, fh) => {
+  const q = G.applyH(H, G.pageCorners(pw, ph));
+  if (!G.quadConvex(q)) return [0, 0];
+  const inter = G.clipPoly(q, new Float64Array([0, 0, fw, 0, fw, fh, 0, fh]));
+  const ia = inter.length >= 6 ? G.polyArea(inter) : 0;
+  const qa = G.polyArea(q);
+  return [ia / (fw * fh), qa > 1e-6 ? ia / qa : 0];
+};
+
+G.visiblePagePoly = (H, pw, ph, fw, fh) => {
+  const Hi = G.inv3(H);
+  const pc = G.applyH(Hi, new Float64Array([0, 0, fw, 0, fw, fh, 0, fh]));
+  if (!G.quadConvex(pc)) return null;
+  const poly = G.clipPoly(G.pageCorners(pw, ph), pc);
+  return poly.length >= 6 ? poly : null;
+};
+
+// symmetric eigen-decomposition (Jacobi) — returns eigenvector of smallest eigenvalue
+G.smallestEigvec = (M, n) => {
+  const A = Float64Array.from(M), V = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) V[i * n + i] = 1;
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p * n + q] ** 2;
+    if (off < 1e-22) break;
+    for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+      const apq = A[p * n + q];
+      if (Math.abs(apq) < 1e-300) continue;
+      const app = A[p * n + p], aqq = A[q * n + q];
+      const th = (aqq - app) / (2 * apq);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < n; k++) {
+        const akp = A[k * n + p], akq = A[k * n + q];
+        A[k * n + p] = c * akp - s * akq; A[k * n + q] = s * akp + c * akq;
+      }
+      for (let k = 0; k < n; k++) {
+        const apk = A[p * n + k], aqk = A[q * n + k];
+        A[p * n + k] = c * apk - s * aqk; A[q * n + k] = s * apk + c * aqk;
+      }
+      for (let k = 0; k < n; k++) {
+        const vkp = V[k * n + p], vkq = V[k * n + q];
+        V[k * n + p] = c * vkp - s * vkq; V[k * n + q] = s * vkp + c * vkq;
+      }
+    }
+  }
+  let mi = 0; for (let i = 1; i < n; i++) if (A[i * n + i] < A[mi * n + mi]) mi = i;
+  const v = new Float64Array(n); for (let k = 0; k < n; k++) v[k] = V[k * n + mi];
+  return v;
+};
+
+G.hartley = (pts) => {
+  const n = pts.length >> 1; let cx = 0, cy = 0;
+  for (let k = 0; k < n; k++) { cx += pts[2 * k]; cy += pts[2 * k + 1]; }
+  cx /= n; cy /= n; let d = 0;
+  for (let k = 0; k < n; k++) d += Math.hypot(pts[2 * k] - cx, pts[2 * k + 1] - cy);
+  d /= n; const s = Math.SQRT2 / Math.max(d, 1e-9);
+  return new Float64Array([s, 0, -s * cx, 0, s, -s * cy, 0, 0, 1]);
+};
+
+// Weighted DLT: point pairs (2 rows each) + edge samples (1 row each: normal direction only)
+G.solveHWeighted = (src, dst, wp, esrc, edst, enrm, we) => {
+  const np_ = src.length >> 1, ne = esrc ? esrc.length >> 1 : 0;
+  if (2 * np_ + ne < 8) return null;
+  const all_s = new Float64Array(src.length + (ne ? esrc.length : 0)); all_s.set(src); if (ne) all_s.set(esrc, src.length);
+  const all_d = new Float64Array(dst.length + (ne ? edst.length : 0)); all_d.set(dst); if (ne) all_d.set(edst, dst.length);
+  const Ts = G.hartley(all_s), Td = G.hartley(all_d);
+  const M = new Float64Array(81);
+  const addRow = (r, w) => { for (let i = 0; i < 9; i++) { const ri = r[i] * w; if (ri === 0) continue; for (let j = 0; j < 9; j++) M[i * 9 + j] += ri * r[j]; } };
+  const ps = G.applyH(Ts, src), pd = G.applyH(Td, dst);
+  for (let k = 0; k < np_; k++) {
+    const X = ps[2 * k], Y = ps[2 * k + 1], u = pd[2 * k], v = pd[2 * k + 1], w = wp[k];
+    addRow([-X, -Y, -1, 0, 0, 0, u * X, u * Y, u], w);
+    addRow([0, 0, 0, -X, -Y, -1, v * X, v * Y, v], w);
+  }
+  if (ne) {
+    const es = G.applyH(Ts, esrc), ed = G.applyH(Td, edst);
+    for (let k = 0; k < ne; k++) {
+      const X = es[2 * k], Y = es[2 * k + 1], u = ed[2 * k], v = ed[2 * k + 1], nx = enrm[2 * k], ny = enrm[2 * k + 1];
+      const c = nx * u + ny * v;
+      addRow([nx * X, nx * Y, nx, ny * X, ny * Y, ny, -c * X, -c * Y, -c], we[k]);
+    }
+  }
+  const h = G.smallestEigvec(M, 9);
+  const H = G.mul3(G.mul3(G.inv3(Td), h), Ts);
+  if (Math.abs(H[8]) < 1e-12) return null;
+  return G.norm(H);
+};
+
+G.irlsH = (H0, src, dst, bw, esrc, edst, enrm, ew, sigPt = 2.5, sigEdge = 2.0, iters = 3) => {
+  let H = H0;
+  const np_ = src.length >> 1, ne = esrc ? esrc.length >> 1 : 0;
+  for (let it = 0; it < iters; it++) {
+    const wp = new Float64Array(np_);
+    if (np_) {
+      const p = G.applyH(H, src);
+      for (let k = 0; k < np_; k++) { const r = Math.hypot(p[2 * k] - dst[2 * k], p[2 * k + 1] - dst[2 * k + 1]); wp[k] = bw[k] / (1 + (r / sigPt) ** 2); }
+    }
+    let we = null;
+    if (ne) {
+      we = new Float64Array(ne);
+      const pe = G.applyH(H, esrc);
+      for (let k = 0; k < ne; k++) {
+        const re = Math.abs((pe[2 * k] - edst[2 * k]) * enrm[2 * k] + (pe[2 * k + 1] - edst[2 * k + 1]) * enrm[2 * k + 1]);
+        we[k] = ew[k] / (1 + (re / sigEdge) ** 2);
+      }
+    }
+    const Hn = G.solveHWeighted(src, dst, wp, esrc, edst, enrm, we);
+    if (!Hn) break;
+    H = Hn;
+  }
+  return H;
+};
+
+// perspective transform from 4 point pairs (flat arrays)
+G.quadToQuad = (s, d) => {
+  const A = [], b = [];
+  for (let k = 0; k < 4; k++) {
+    const x = s[2 * k], y = s[2 * k + 1], u = d[2 * k], v = d[2 * k + 1];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  const h = G.solveLinear(A, b);
+  return new Float64Array([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]);
+};
+
+// dense Gaussian elimination with partial pivoting; A: array of rows
+G.solveLinear = (A, b) => {
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c] || 1e-12;
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / d; if (f) for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  const x = new Float64Array(n);
+  for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let k = r + 1; k < n; k++) s -= M[r][k] * x[k]; x[r] = s / (M[r][r] || 1e-12); }
+  return x;
+};
+
+// Cholesky solve for SPD matrix stored flat (n x n)
+G.cholSolve = (A, b, n) => {
+  const L = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) {
+    let s = A[i * n + j];
+    for (let k = 0; k < j; k++) s -= L[i * n + k] * L[j * n + k];
+    if (i === j) { if (s <= 0) return null; L[i * n + i] = Math.sqrt(s); } else L[i * n + j] = s / L[j * n + j];
+  }
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= L[i * n + k] * y[k]; y[i] = s / L[i * n + i]; }
+  const x = new Float64Array(n);
+  for (let i = n - 1; i >= 0; i--) { let s = y[i]; for (let k = i + 1; k < n; k++) s -= L[k * n + i] * x[k]; x[i] = s / L[i * n + i]; }
+  return x;
+};
+
+G.STANDARD_RATIOS = { Letter: 11 / 8.5, A4: 297 / 210, Legal: 14 / 8.5, A5: 210 / 148 };
+G.estimateAspect = (q, fw, fh, hfov = 68) => {
+  const u0 = fw / 2, v0 = fh / 2;
+  const P = (i) => [q[2 * i], q[2 * i + 1], 1];
+  const m1 = P(0), m2 = P(1), m3 = P(3), m4 = P(2);
+  const cr = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const k2 = dot(cr(m1, m4), m3) / dot(cr(m2, m4), m3), k3 = dot(cr(m1, m4), m2) / dot(cr(m3, m4), m2);
+  const n2 = [k2 * m2[0] - m1[0], k2 * m2[1] - m1[1], k2 * m2[2] - m1[2]];
+  const n3 = [k3 * m3[0] - m1[0], k3 * m3[1] - m1[1], k3 * m3[2] - m1[2]];
+  const fa = (fw / 2) / Math.tan(hfov * Math.PI / 360);
+  let f = fa;
+  const den = n2[2] * n3[2];
+  if (Math.abs(den) > 1e-9) {
+    const f2 = -((n2[0] * n3[0] - (n2[0] * n3[2] + n2[2] * n3[0]) * u0 + n2[2] * n3[2] * u0 * u0) +
+      (n2[1] * n3[1] - (n2[1] * n3[2] + n2[2] * n3[1]) * v0 + n2[2] * n3[2] * v0 * v0)) / den;
+    if (f2 > 0) { const fe = Math.sqrt(f2); if (fe > 0.6 * fa && fe < 1.6 * fa) f = fe; }
+  }
+  const B = (n) => { const x = (n[0] - u0 * n[2]) / f, y = (n[1] - v0 * n[2]) / f; return x * x + y * y + n[2] * n[2]; };
+  const w2 = B(n2), h2 = B(n3);
+  if (w2 <= 0 || h2 <= 0) return 1.294;
+  return Math.sqrt(h2 / w2);
+};
+G.snapRatio = (r, tol = 0.035) => {
+  const portrait = r >= 1, rr = portrait ? r : 1 / r;
+  let best = null, name = null;
+  for (const [n, v] of Object.entries(G.STANDARD_RATIOS)) if (Math.abs(rr - v) / v < tol && (best === null || Math.abs(rr - v) < Math.abs(rr - best))) { best = v; name = n; }
+  if (best === null) return [r, null];
+  return [portrait ? best : 1 / best, name];
+};
+
+// Inverse-compositional Lucas–Kanade for a homography (replaces cv.findTransformECC,
+// which throws on hard inputs; repeated throws wedge the OpenCV.js module).
+// T, I: Float32Array (w*h) local-contrast-normalised template / input; mask: Uint8Array.
+// Finds W (pixel coords) with I(W(x)) ≈ T(x). Never throws; returns {W, rho} (rho = NCC after).
+G.alignIC = (T, I, mask, w, h, iters = 12, step = 1) => {
+  const cx = w / 2, cy = h / 2, s = 2 / Math.max(w, h);
+  const idx = [];
+  for (let y = 1; y < h - 1; y += step) for (let x = 1; x < w - 1; x += step) { const i = y * w + x; if (mask[i]) idx.push(i); }
+  const n = idx.length;
+  if (n < 60) return { W: null, rho: null };
+  const SD = new Float64Array(n * 8), Tv = new Float64Array(n), XN = new Float64Array(n), YN = new Float64Array(n);
+  const Hs = new Float64Array(64);
+  for (let k = 0; k < n; k++) {
+    const i = idx[k], x = i % w, y = (i / w) | 0;
+    const gx = (T[i + 1] - T[i - 1]) * 0.5 / s, gy = (T[i + w] - T[i - w]) * 0.5 / s;   // gradient in normalised units
+    const xn = (x - cx) * s, yn = (y - cy) * s;
+    XN[k] = xn; YN[k] = yn; Tv[k] = T[i];
+    const J = [gx * xn, gx * yn, gx, gy * xn, gy * yn, gy, -(gx * xn + gy * yn) * xn, -(gx * xn + gy * yn) * yn];
+    for (let a = 0; a < 8; a++) { SD[k * 8 + a] = J[a]; for (let b = a; b < 8; b++) Hs[a * 8 + b] += J[a] * J[b]; }
+  }
+  for (let a = 0; a < 8; a++) for (let b = 0; b < a; b++) Hs[a * 8 + b] = Hs[b * 8 + a];
+  for (let a = 0; a < 8; a++) Hs[a * 9] *= 1.0001;               // tiny damping
+  // warp in normalised coords
+  let Wn = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const sample = (x, y) => {
+    if (x < 0 || y < 0 || x > w - 1.001 || y > h - 1.001) return NaN;
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+    return I[i] * (1 - fx) * (1 - fy) + I[i + 1] * fx * (1 - fy) + I[i + w] * (1 - fx) * fy + I[i + w + 1] * fx * fy;
+  };
+  const Hrows = []; for (let a = 0; a < 8; a++) Hrows.push(Array.from(Hs.subarray(a * 8, a * 8 + 8)));
+  // template statistics (for ECC-like photometric normalisation of the warped input)
+  let tm = 0; for (let k = 0; k < n; k++) tm += Tv[k]; tm /= n;
+  let tv = 0; for (let k = 0; k < n; k++) tv += (Tv[k] - tm) ** 2; const tsd = Math.sqrt(tv / n) || 1;
+  const vals = new Float64Array(n);
+  for (let it = 0; it < iters; it++) {
+    const b = new Float64Array(8); let used = 0, im = 0, iv = 0;
+    for (let k = 0; k < n; k++) {
+      const xn = XN[k], yn = YN[k], z = Wn[6] * xn + Wn[7] * yn + Wn[8];
+      const u = (Wn[0] * xn + Wn[1] * yn + Wn[2]) / z, v = (Wn[3] * xn + Wn[4] * yn + Wn[5]) / z;
+      const val = sample(u / s + cx, v / s + cy);
+      vals[k] = val;
+      if (val === val) { used++; im += val; iv += val * val; }
+    }
+    if (used < 0.3 * n) return { W: null, rho: null };
+    im /= used; const isd = Math.sqrt(Math.max(iv / used - im * im, 1e-12));
+    const gsc = tsd / isd;
+    for (let k = 0; k < n; k++) {
+      const val = vals[k]; if (val !== val) continue;
+      const e = (val - im) * gsc - (Tv[k] - tm);
+      for (let a = 0; a < 8; a++) b[a] += SD[k * 8 + a] * e;
+    }
+    const dp = G.solveLinear(Hrows, Array.from(b));
+    if (!dp.every(isFinite)) return { W: null, rho: null };
+    const D = new Float64Array([1 + dp[0], dp[1], dp[2], dp[3], 1 + dp[4], dp[5], dp[6], dp[7], 1]);
+    Wn = G.norm(G.mul3(Wn, G.inv3(D)));
+    if (!Wn.every(isFinite)) return { W: null, rho: null };
+    let mag = 0; for (let a = 0; a < 8; a++) mag = Math.max(mag, Math.abs(dp[a]));
+    if (mag < 1e-4) break;
+  }
+  // correlation after alignment
+  let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, m = 0;
+  for (let k = 0; k < n; k++) {
+    const xn = XN[k], yn = YN[k], z = Wn[6] * xn + Wn[7] * yn + Wn[8];
+    const val = sample(((Wn[0] * xn + Wn[1] * yn + Wn[2]) / z) / s + cx, ((Wn[3] * xn + Wn[4] * yn + Wn[5]) / z) / s + cy);
+    if (val !== val) continue;
+    const t = Tv[k]; m++; sa += t; sb += val; saa += t * t; sbb += val * val; sab += t * val;
+  }
+  if (m < 50) return { W: null, rho: null };
+  const cov = sab / m - (sa / m) * (sb / m), va = saa / m - (sa / m) ** 2, vb = sbb / m - (sb / m) ** 2;
+  const rho = va > 1e-12 && vb > 1e-12 ? cov / Math.sqrt(va * vb) : 0;
+  // back to pixel coordinates: W = N^-1 Wn N
+  const N = new Float64Array([s, 0, -cx * s, 0, s, -cy * s, 0, 0, 1]);
+  const W = G.norm(G.mul3(G.mul3(G.inv3(N), Wn), N));
+  return { W, rho };
+};
+
+// ---------------------------------------------------------------------------
+// mesh.js — bend grid (port of mesh.py). frame point = H(p + d(p)).
+// ---------------------------------------------------------------------------
+class Mesh {
+  constructor(w0, h0, gx = 7, gy = 9) {
+    this.w0 = w0; this.h0 = h0; this.gx = gx; this.gy = gy;
+    this.n = gx * gy;
+    this.d = new Float64Array(this.n * 2);
+    this._LL = null;
+  }
+  reset() { this.d.fill(0); }
+  magnitude() { let m = 0; for (let k = 0; k < this.n; k++) m = Math.max(m, Math.hypot(this.d[2 * k], this.d[2 * k + 1])); return m; }
+  decay(f) { for (let i = 0; i < this.d.length; i++) this.d[i] *= f; }
+  _cell(x, y) {
+    let u = x / this.w0 * (this.gx - 1), v = y / this.h0 * (this.gy - 1);
+    u = Math.min(Math.max(u, 0), this.gx - 1 - 1e-9); v = Math.min(Math.max(v, 0), this.gy - 1 - 1e-9);
+    const i = Math.floor(u), j = Math.floor(v);
+    return [i, j, u - i, v - j];
+  }
+  weights(x, y) {
+    const [i, j, fu, fv] = this._cell(x, y), gx = this.gx;
+    return [[j * gx + i, j * gx + i + 1, (j + 1) * gx + i, (j + 1) * gx + i + 1],
+    [(1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv]];
+  }
+  disp(x, y) {
+    const [idx, w] = this.weights(x, y); let dx = 0, dy = 0;
+    for (let c = 0; c < 4; c++) { dx += this.d[2 * idx[c]] * w[c]; dy += this.d[2 * idx[c] + 1] * w[c]; }
+    return [dx, dy];
+  }
+  deform(pts) {
+    const out = new Float64Array(pts.length);
+    for (let k = 0; k < pts.length; k += 2) { const [dx, dy] = this.disp(pts[k], pts[k + 1]); out[k] = pts[k] + dx; out[k + 1] = pts[k + 1] + dy; }
+    return out;
+  }
+  undeform(q, iters = 2) {
+    const out = new Float64Array(q.length);
+    for (let k = 0; k < q.length; k += 2) {
+      let [dx, dy] = this.disp(q[k], q[k + 1]); let px = q[k] - dx, py = q[k + 1] - dy;
+      for (let it = 1; it < iters; it++) { [dx, dy] = this.disp(px, py); px = q[k] - dx; py = q[k + 1] - dy; }
+      out[k] = px; out[k + 1] = py;
+    }
+    return out;
+  }
+  _laplacian() {
+    if (this._LL) return this._LL;
+    const n = this.n, gx = this.gx, gy = this.gy, rows = [];
+    for (let j = 0; j < gy; j++) for (let i = 0; i < gx; i++) {
+      const k = j * gx + i;
+      if (i > 0 && i < gx - 1) rows.push([[k, -2], [k - 1, 1], [k + 1, 1]]);
+      if (j > 0 && j < gy - 1) rows.push([[k, -2], [k - gx, 1], [k + gx, 1]]);
+      if (i > 0 && i < gx - 1 && j > 0 && j < gy - 1) rows.push([[k - gx - 1, 0.5], [k + gx + 1, 0.5], [k - gx + 1, -0.5], [k + gx - 1, -0.5]]);
+    }
+    // L^T L (n x n)
+    const LtL = new Float64Array(n * n);
+    for (const r of rows) for (const [a, va] of r) for (const [b, vb] of r) LtL[a * n + b] += va * vb;
+    this._LL = LtL;
+    return LtL;
+  }
+  // Fit increment from observed frame-space flow at undeformed page points.
+  fitIncrement(H, pObs, flow, wts, lamSmooth = 1.5, lamZero = 0.01, lamTemp = 0.3) {
+    const N = pObs.length >> 1, n = this.n, m = 2 * n;
+    if (N < 10) return 0;
+    const AtA = new Float64Array(m * m), Atb = new Float64Array(m);
+    const q = this.deform(pObs);
+    for (let s = 0; s < N; s++) {
+      const qx = q[2 * s], qy = q[2 * s + 1];
+      const x0 = G.applyH(H, [qx, qy]), x1 = G.applyH(H, [qx + 1, qy]), x2 = G.applyH(H, [qx, qy + 1]);
+      const jx = [x1[0] - x0[0], x1[1] - x0[1]], jy = [x2[0] - x0[0], x2[1] - x0[1]];
+      const [idx, bw] = this.weights(pObs[2 * s], pObs[2 * s + 1]);
+      const w = wts[s];
+      // two equations: row_x = sum_c bw_c*(jx0*ddx_c + jy0*ddy_c) = fx ; row_y likewise
+      for (let e = 0; e < 2; e++) {
+        const cols = [], vals = [];
+        for (let c = 0; c < 4; c++) { cols.push(2 * idx[c], 2 * idx[c] + 1); vals.push(bw[c] * jx[e], bw[c] * jy[e]); }
+        const rhs = flow[2 * s + e];
+        for (let a = 0; a < 8; a++) {
+          Atb[cols[a]] += w * vals[a] * rhs;
+          for (let b = 0; b < 8; b++) AtA[cols[a] * m + cols[b]] += w * vals[a] * vals[b];
+        }
+      }
+    }
+    let md = 0; for (let i = 0; i < m; i++) md += AtA[i * m + i]; md = md / m + 1e-9;
+    const ls = lamSmooth * md, lz = lamZero * md, lt = lamTemp * md;
+    const LtL = this._laplacian();
+    // kron(LtL, I2) contributions and regularisers on d0 + dd
+    for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) {
+      const v = LtL[a * n + b]; if (!v) continue;
+      for (let c = 0; c < 2; c++) {
+        AtA[(2 * a + c) * m + (2 * b + c)] += ls * v;
+        Atb[2 * a + c] -= ls * v * this.d[2 * b + c];
+      }
+    }
+    for (let i = 0; i < m; i++) { AtA[i * m + i] += lz + lt; Atb[i] -= lz * this.d[i]; }
+    const dd = G.cholSolve(AtA, Atb, m);
+    if (!dd) return 0;
+    let step = 0;
+    const lim = 0.12 * this.w0;
+    for (let k = 0; k < n; k++) {
+      step = Math.max(step, Math.hypot(dd[2 * k], dd[2 * k + 1]));
+      let nx = this.d[2 * k] + dd[2 * k], ny = this.d[2 * k + 1] + dd[2 * k + 1];
+      const mg = Math.hypot(nx, ny); if (mg > lim) { nx *= lim / mg; ny *= lim / mg; }
+      this.d[2 * k] = nx; this.d[2 * k + 1] = ny;
+    }
+    this._removeAffine();
+    return step;
+  }
+  _removeAffine() {
+    // least squares affine fit of node displacements, subtracted
+    const n = this.n, A = new Float64Array(9), bx = new Float64Array(3), by = new Float64Array(3);
+    for (let j = 0; j < this.gy; j++) for (let i = 0; i < this.gx; i++) {
+      const k = j * this.gx + i, x = i * this.w0 / (this.gx - 1), y = j * this.h0 / (this.gy - 1), r = [x, y, 1];
+      for (let a = 0; a < 3; a++) { bx[a] += r[a] * this.d[2 * k]; by[a] += r[a] * this.d[2 * k + 1]; for (let b = 0; b < 3; b++) A[a * 3 + b] += r[a] * r[b]; }
+    }
+    const rows = [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]];
+    const cx = G.solveLinear(rows, Array.from(bx)), cy = G.solveLinear(rows, Array.from(by));
+    for (let j = 0; j < this.gy; j++) for (let i = 0; i < this.gx; i++) {
+      const k = j * this.gx + i, x = i * this.w0 / (this.gx - 1), y = j * this.h0 / (this.gy - 1);
+      this.d[2 * k] -= cx[0] * x + cx[1] * y + cx[2];
+      this.d[2 * k + 1] -= cy[0] * x + cy[1] * y + cy[2];
+    }
+  }
+  // coarse grid -> dense map (Float32Array w*h for x and y), exact pixel-centre alignment
+  _dense(fn, x0, y0, w, h, step) {
+    const c = step / 2 - 0.5, nx = Math.ceil(w / step) + 2, ny = Math.ceil(h / step) + 2;
+    const gxv = new Float32Array(nx * ny), gyv = new Float32Array(nx * ny);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const [vx, vy] = fn(x0 + c + (i - 1) * step, y0 + c + (j - 1) * step);
+      gxv[j * nx + i] = vx; gyv[j * nx + i] = vy;
+    }
+    const mx = new Float32Array(w * h), my = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const gyf = (y + step - c) / step - 0 ; // grid coordinate of pixel y (with offset of 1 cell)
+      const v = (y - c) / step + 1, j0 = Math.min(Math.max(Math.floor(v), 0), ny - 2), fv = Math.min(Math.max(v - j0, 0), 1);
+      for (let x = 0; x < w; x++) {
+        const u = (x - c) / step + 1, i0 = Math.min(Math.max(Math.floor(u), 0), nx - 2), fu = Math.min(Math.max(u - i0, 0), 1);
+        const a = j0 * nx + i0, b = a + 1, cc = a + nx, d = cc + 1;
+        const w00 = (1 - fu) * (1 - fv), w01 = fu * (1 - fv), w10 = (1 - fu) * fv, w11 = fu * fv;
+        mx[y * w + x] = gxv[a] * w00 + gxv[b] * w01 + gxv[cc] * w10 + gxv[d] * w11;
+        my[y * w + x] = gyv[a] * w00 + gyv[b] * w01 + gyv[cc] * w10 + gyv[d] * w11;
+      }
+    }
+    return [mx, my];
+  }
+  frameToPageMaps(H, w, h, scalePage = 1, step = 4) {
+    const Hi = G.inv3(H);
+    return this._dense((x, y) => {
+      const q = G.applyH(Hi, [x, y]);
+      let [dx, dy] = this.disp(q[0], q[1]); let px = q[0] - dx, py = q[1] - dy;
+      [dx, dy] = this.disp(px, py); px = q[0] - dx; py = q[1] - dy;
+      return [px * scalePage, py * scalePage];
+    }, 0, 0, w, h, step);
+  }
+  pageToFrameMaps(H, x0, y0, bw, bh, step = 8) {
+    return this._dense((x, y) => { const [dx, dy] = this.disp(x, y); const f = G.applyH(H, [x + dx, y + dy]); return [f[0], f[1]]; }, x0, y0, bw, bh, step);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// memory.js — page memory (port of memory.py). Page-L0 coords, width PAGE_W0.
+// Uses OpenCV.js (global `cv`). Every Mat created here is deleted here unless returned.
+// ---------------------------------------------------------------------------
+const PAGE_W0 = 1600, N_LEVELS = 4;
+
+function matF32(m) { const f = new cv.Mat(); m.convertTo(f, cv.CV_32F); return f; }
+
+// local contrast normalisation (returns CV_32F Mat)
+function lcn(img, sigma, eps = 6.0) {
+  const f = matF32(img), mu = new cv.Mat(), d = new cv.Mat(), d2 = new cv.Mat(), sd = new cv.Mat();
+  const ks = new cv.Size(0, 0);
+  cv.GaussianBlur(f, mu, ks, sigma, sigma);
+  cv.subtract(f, mu, d);
+  cv.multiply(d, d, d2);
+  cv.GaussianBlur(d2, sd, ks, sigma, sigma);
+  cv.sqrt(sd, sd);
+  sd.convertTo(sd, -1, 1, eps);
+  const out = new cv.Mat(); cv.divide(d, sd, out);
+  f.delete(); mu.delete(); d.delete(); d2.delete(); sd.delete();
+  return out;
+}
+function localStd(img, sigma) {
+  const f = matF32(img), mu = new cv.Mat(), d = new cv.Mat(), d2 = new cv.Mat(), sd = new cv.Mat();
+  const ks = new cv.Size(0, 0);
+  cv.GaussianBlur(f, mu, ks, sigma, sigma); cv.subtract(f, mu, d); cv.multiply(d, d, d2);
+  cv.GaussianBlur(d2, sd, ks, sigma, sigma); cv.sqrt(sd, sd);
+  f.delete(); mu.delete(); d.delete(); d2.delete();
+  return sd;
+}
+// compare only where memory has marks; falls back to the whole valid area
+function structureMask(tmpl, valid, sigma, thr = 4.0, minFrac = 0.08) {
+  const st = localStd(tmpl, sigma), sm = new cv.Mat();
+  cv.threshold(st, sm, thr, 255, cv.THRESH_BINARY); st.delete();
+  const sm8 = new cv.Mat(); sm.convertTo(sm8, cv.CV_8U); sm.delete();
+  const k = cv.Mat.ones(5, 5, cv.CV_8U); cv.dilate(sm8, sm8, k); k.delete();
+  const m = new cv.Mat(); cv.bitwise_and(sm8, valid, m); sm8.delete();
+  if (cv.countNonZero(m) < minFrac * Math.max(cv.countNonZero(valid), 1)) { m.delete(); return valid.clone(); }
+  return m;
+}
+function nccMasked(a, b, mask) {
+  const A = a.data32F, B = b.data32F, M = mask.data; let n = 0, sa = 0, sb = 0;
+  for (let i = 0; i < M.length; i++) if (M[i]) { n++; sa += A[i]; sb += B[i]; }
+  if (n < 50) return null;
+  const ma = sa / n, mb = sb / n; let sab = 0, saa = 0, sbb = 0;
+  for (let i = 0; i < M.length; i++) if (M[i]) { const x = A[i] - ma, y = B[i] - mb; sab += x * y; saa += x * x; sbb += y * y; }
+  const d = Math.sqrt(saa * sbb); return d > 1e-9 ? sab / d : null;
+}
+
+class PageMemory {
+  constructor(aspect) {
+    this.w0 = PAGE_W0; this.h0 = Math.round(PAGE_W0 * aspect); this.aspect = aspect;
+    this.gray = cv.Mat.zeros(this.h0, this.w0, cv.CV_8U);
+    this.qMat = cv.Mat.zeros(this.h0, this.w0, cv.CV_32F);   // detail level per page pixel (0 = unseen)
+    this.levels = []; this.validLevels = [];
+    this.kpPage = new Float32Array(0); this.des = null;
+    this.dirty = 0; this.nUpdates = 0;
+    this.clahe = new cv.CLAHE(2.5, new cv.Size(8, 8));
+    this.orb = new cv.ORB(1500, 1.25, 6, 19, 0, 2, 0, 19, 10);
+  }
+  get quality() { return this.qMat.data32F; }   // fresh view every time (heap can move)
+  dispose() {
+    this.qMat.delete(); this.gray.delete(); this.levels.forEach(m => m.delete()); this.validLevels.forEach(m => m.delete());
+    if (this.des) this.des.delete(); this.clahe.delete(); this.orb.delete();
+  }
+  corners() { return G.pageCorners(this.w0, this.h0); }
+  rebuildPyramid() {
+    this.levels.forEach((m, i) => { if (i > 0) m.delete(); }); this.validLevels.forEach(m => m.delete());
+    this.levels = [this.gray];
+    const vf = new cv.Mat(), v = new cv.Mat();
+    cv.threshold(this.qMat, vf, 0, 255, cv.THRESH_BINARY); vf.convertTo(v, cv.CV_8U); vf.delete();
+    this.validLevels = [v];
+    for (let k = 1; k < N_LEVELS; k++) {
+      const l = new cv.Mat(); cv.pyrDown(this.levels[k - 1], l); this.levels.push(l);
+      const vv = new cv.Mat(); cv.resize(this.validLevels[k - 1], vv, new cv.Size(l.cols, l.rows), 0, 0, cv.INTER_AREA);
+      cv.threshold(vv, vv, 250, 255, cv.THRESH_BINARY); this.validLevels.push(vv);
+    }
+  }
+  levelForScale(s) {
+    if (s <= 0) return N_LEVELS - 1;
+    return Math.min(Math.max(Math.floor(-Math.log2(Math.max(s, 1e-6)) + 0.3), 0), N_LEVELS - 1);
+  }
+  // returns {img, val} Mats (caller deletes)
+  render(H, w, h, scaleHint, mesh) {
+    const k = this.levelForScale(scaleHint), s = 2 ** k;
+    const img = new cv.Mat(), val = new cv.Mat();
+    if (mesh && mesh.magnitude() > 0.3 * s) {
+      const [mx, my] = mesh.frameToPageMaps(H, w, h, 1 / s);
+      const MX = cv.matFromArray(h, w, cv.CV_32F, mx), MY = cv.matFromArray(h, w, cv.CV_32F, my);
+      cv.remap(this.levels[k], img, MX, MY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      cv.remap(this.validLevels[k], val, MX, MY, cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      MX.delete(); MY.delete();
+    } else {
+      const Hk = G.mul3(H, G.diag(s, s));
+      const M = cv.matFromArray(3, 3, cv.CV_64F, Array.from(Hk));
+      cv.warpPerspective(this.levels[k], img, M, new cv.Size(w, h), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      cv.warpPerspective(this.validLevels[k], val, M, new cv.Size(w, h), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      M.delete();
+    }
+    return { img, val };
+  }
+  // write a confirmed frame where it improves detail. Hfull: page-L0 -> full-res frame.
+  update(fullGray, Hfull, sharp, opts = {}) {
+    const minGain = opts.minGain ?? 1.8, force = !!opts.force, margin = opts.borderMargin ?? 12;
+    const fw = fullGray.cols, fh = fullGray.rows;
+    const pc = G.applyH(G.inv3(Hfull), [0, 0, fw, 0, fw, fh, 0, fh]);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let k = 0; k < 4; k++) { x0 = Math.min(x0, pc[2 * k]); x1 = Math.max(x1, pc[2 * k]); y0 = Math.min(y0, pc[2 * k + 1]); y1 = Math.max(y1, pc[2 * k + 1]); }
+    x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(this.w0, Math.ceil(x1)); y1 = Math.min(this.h0, Math.ceil(y1));
+    if (!(x1 - x0 >= 8 && y1 - y0 >= 8)) return 0;
+    // coarse pre-pass on 16 px tiles: where would this frame improve memory at all?
+    const TS = 16;
+    let tileOn = null, tnx = 0, tny = 0, tx0 = x0, ty0 = y0;
+    if (!force) {
+      const Qc = this.quality, mesh0 = opts.mesh;
+      tnx = Math.ceil((x1 - x0) / TS); tny = Math.ceil((y1 - y0) / TS);
+      const hit = new Uint8Array(tnx * tny); let hits = 0, samples = 0;
+      for (let ty = 0; ty < tny; ty++) for (let tx = 0; tx < tnx; tx++) {
+        const X = Math.min(x0 + tx * TS + TS / 2, x1 - 1), Y = Math.min(y0 + ty * TS + TS / 2, y1 - 1);
+        let px = X, py = Y; if (mesh0) { const [dx, dy] = mesh0.disp(X, Y); px += dx; py += dy; }
+        const w_ = Hfull[6] * px + Hfull[7] * py + Hfull[8], fx = (Hfull[0] * px + Hfull[1] * py + Hfull[2]) / w_, fy = (Hfull[3] * px + Hfull[4] * py + Hfull[5]) / w_;
+        if (fx < 2 || fy < 2 || fx > fw - 3 || fy > fh - 3) continue;
+        if (X < margin || Y < margin || X >= this.w0 - margin || Y >= this.h0 - margin) continue;
+        const pmk = opts.paperMask;
+        if (pmk) { const mx_ = Math.round(fx * (opts.maskScale || 1)), my_ = Math.round(fy * (opts.maskScale || 1)); if (mx_ < 0 || my_ < 0 || mx_ >= pmk.cols || my_ >= pmk.rows || pmk.data[my_ * pmk.cols + mx_] < 128) continue; }
+        samples++;
+        const q = Math.min(Math.sqrt(Math.max(G.jacobian(Hfull, X, Y).det, 0)), 1.6) * sharp, oq = Qc[Y * this.w0 + X];
+        if (oq <= 0 || q > oq * minGain) { hit[ty * tnx + tx] = 1; hits++; }
+      }
+      // small scattered gains are not worth a full write
+      if (hits < Math.max(4, 0.02 * samples)) return 0;
+      if (opts.dryRun) return hits / Math.max(samples, 1);
+      tileOn = new Uint8Array(tnx * tny);
+      for (let ty = 0; ty < tny; ty++) for (let tx = 0; tx < tnx; tx++) if (hit[ty * tnx + tx])
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const a = tx + dx, b = ty + dy; if (a >= 0 && b >= 0 && a < tnx && b < tny) tileOn[b * tnx + a] = 1; }
+      // shrink the box to the active tiles
+      let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+      for (let ty = 0; ty < tny; ty++) for (let tx = 0; tx < tnx; tx++) if (tileOn[ty * tnx + tx]) { bx0 = Math.min(bx0, tx); by0 = Math.min(by0, ty); bx1 = Math.max(bx1, tx); by1 = Math.max(by1, ty); }
+      const nx0 = x0 + bx0 * TS, ny0 = y0 + by0 * TS, nx1 = Math.min(x1, x0 + (bx1 + 1) * TS), ny1 = Math.min(y1, y0 + (by1 + 1) * TS);
+      x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
+    }
+    const tileAt = (X, Y) => !tileOn || tileOn[Math.floor((Y - ty0) / TS) * tnx + Math.floor((X - tx0) / TS)];
+    const bw = x1 - x0, bh = y1 - y0;
+    let mx = null, my = null;
+    const patch = new cv.Mat();
+    const mesh = opts.mesh;
+    if (mesh && mesh.magnitude() > 0.3) {
+      [mx, my] = mesh.pageToFrameMaps(Hfull, x0, y0, bw, bh);
+      const MX = cv.matFromArray(bh, bw, cv.CV_32F, mx), MY = cv.matFromArray(bh, bw, cv.CV_32F, my);
+      cv.remap(fullGray, patch, MX, MY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      MX.delete(); MY.delete();
+    } else {
+      const Hb = G.mul3(Hfull, new Float64Array([1, 0, x0, 0, 1, y0, 0, 0, 1]));
+      const M = cv.matFromArray(3, 3, cv.CV_64F, Array.from(Hb));
+      cv.warpPerspective(fullGray, patch, M, new cv.Size(bw, bh), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_CONSTANT, new cv.Scalar(0));
+      M.delete();
+      // dense frame positions for inside/paper tests
+      mx = new Float32Array(bw * bh); my = new Float32Array(bw * bh);
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        const X = x + x0, Y = y + y0, w = Hfull[6] * X + Hfull[7] * Y + Hfull[8];
+        mx[y * bw + x] = (Hfull[0] * X + Hfull[1] * Y + Hfull[2]) / w; my[y * bw + x] = (Hfull[3] * X + Hfull[4] * Y + Hfull[5]) / w;
+      }
+    }
+    // quality grid: frame px per page px, capped
+    const gs = 8, qgrid = new Float32Array(gs * gs);
+    for (let i = 0; i < gs; i++) for (let j = 0; j < gs; j++) {
+      const { det } = G.jacobian(Hfull, x0 + j * bw / (gs - 1), y0 + i * bh / (gs - 1));
+      qgrid[i * gs + j] = Math.sqrt(Math.max(det, 0));
+    }
+    const pm = opts.paperMask, ms = opts.maskScale || 1;
+    const pmd = pm ? pm.data : null, pmw = pm ? pm.cols : 0, pmh = pm ? pm.rows : 0;
+    const P = patch.data, Gd = this.gray.data, Q = this.quality;
+    const better = new Uint8Array(bw * bh), inside = new Uint8Array(bw * bh), qmap = new Float32Array(bw * bh);
+    let nb = 0;
+    for (let y = 0; y < bh; y++) {
+      const gy = y / (bh - 1 || 1) * (gs - 1), i0 = Math.min(Math.floor(gy), gs - 2), fy = gy - i0;
+      for (let x = 0; x < bw; x++) {
+        const k = y * bw + x, fx_ = mx[k], fy_ = my[k];
+        let ins = fx_ >= 2 && fy_ >= 2 && fx_ <= fw - 3 && fy_ <= fh - 3;
+        if (ins && pmd) { const px = Math.round(fx_ * ms), py = Math.round(fy_ * ms); ins = px >= 0 && py >= 0 && px < pmw && py < pmh && pmd[py * pmw + px] > 127; }
+        const X = x + x0, Y = y + y0;
+        if (ins && !tileAt(X, Y)) ins = false;
+        if (ins && margin > 0 && !force && (X < margin || Y < margin || X >= this.w0 - margin || Y >= this.h0 - margin)) ins = false;
+        if (!ins) continue;
+        inside[k] = 1;
+        const gx = x / (bw - 1 || 1) * (gs - 1), j0 = Math.min(Math.floor(gx), gs - 2), fxx = gx - j0;
+        const qv = (qgrid[i0 * gs + j0] * (1 - fxx) * (1 - fy) + qgrid[i0 * gs + j0 + 1] * fxx * (1 - fy) + qgrid[(i0 + 1) * gs + j0] * (1 - fxx) * fy + qgrid[(i0 + 1) * gs + j0 + 1] * fxx * fy);
+        const q = Math.min(qv, 1.6) * sharp; qmap[k] = q;
+        const oq = Q[Y * this.w0 + X];
+        if (force || oq <= 0 || q > oq * minGain) { better[k] = 1; nb++; }
+      }
+    }
+    if (!nb) { patch.delete(); return 0; }
+    // brightness match of the patch to old content where both exist
+    let n = 0, so = 0, soo = 0, sn = 0, snn = 0;
+    for (let y = 0; y < bh; y += 2) for (let x = 0; x < bw; x += 2) {
+      const k = y * bw + x; if (!inside[k]) continue; const g = (y + y0) * this.w0 + x + x0; if (Q[g] <= 0) continue;
+      const o = Gd[g], p = P[k]; n++; so += o; soo += o * o; sn += p; snn += p * p;
+    }
+    let gain = 1, mo = 0, mn = 0;
+    if (n > 200) { mo = so / n; mn = sn / n; const sdo = Math.sqrt(Math.max(soo / n - mo * mo, 1e-6)), sdn = Math.sqrt(Math.max(snn / n - mn * mn, 1e-6)); gain = Math.min(Math.max(sdo / sdn, 0.7), 1.4); }
+    // feathered alpha from `better`
+    const bm = cv.matFromArray(bh, bw, cv.CV_8U, better.map(v => v * 255));
+    const bf = new cv.Mat(); bm.convertTo(bf, cv.CV_32F, 1 / 255); cv.GaussianBlur(bf, bf, new cv.Size(0, 0), 3, 3);
+    const A = bf.data32F;
+    const P2 = patch.data, G2 = this.gray.data, Q2 = this.quality;   // re-fetch views: allocations may move the heap
+    let changed = 0;
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const k = y * bw + x; if (!inside[k]) continue;
+      const g = (y + y0) * this.w0 + x + x0;
+      let a = A[k]; if (Q2[g] <= 0) a = 1;
+      if (a <= 0.001) continue;
+      const pv = n > 200 ? (P2[k] - mn) * gain + mo : P2[k];
+      G2[g] = Math.max(0, Math.min(255, Math.round(G2[g] * (1 - a) + pv * a)));
+      if (better[k]) { Q2[g] = Math.max(qmap[k], Q2[g]); changed++; }
+    }
+    bm.delete(); bf.delete(); patch.delete();
+    const frac = changed / (this.w0 * this.h0);
+    this.dirty += frac; this.nUpdates++;
+    const tp = performance.now();
+    this.rebuildPyramid();
+    this.lastPyrMs = performance.now() - tp; this.lastBox = [bw, bh];
+    return frac;
+  }
+  buildIndex() {
+    const pts = [], desList = [];
+    for (let k = 0; k < 3; k++) {
+      const img = this.levels[k], valid = new cv.Mat();
+      const kk = cv.Mat.ones(7, 7, cv.CV_8U); cv.erode(this.validLevels[k], valid, kk); kk.delete();
+      if (cv.countNonZero(valid) === 0) { valid.delete(); continue; }
+      const eq = new cv.Mat(); this.clahe.apply(img, eq);
+      const kv = new cv.KeyPointVector(), des = new cv.Mat();
+      this.orb.detectAndCompute(eq, valid, kv, des, false);
+      const s = 2 ** k;
+      for (let i = 0; i < kv.size(); i++) { const p = kv.get(i).pt; pts.push(p.x * s, p.y * s); }
+      if (des.rows > 0) desList.push(des); else des.delete();
+      kv.delete(); eq.delete(); valid.delete();
+    }
+    if (this.des) { this.des.delete(); this.des = null; }
+    const total = desList.reduce((a, d) => a + d.rows, 0);
+    if (total > 0) {
+      const all = new cv.Mat(total, 32, cv.CV_8U); let off = 0;
+      for (const d of desList) { all.data.set(d.data, off * 32); off += d.rows; d.delete(); }
+      this.des = all; this.kpPage = new Float32Array(pts);
+    }
+    this.dirty = 0;
+  }
+  coverage() { let c = 0; for (let i = 0; i < this.quality.length; i += 7) if (this.quality[i] > 0) c++; return c / (this.quality.length / 7); }
+}
+
+// ---------------------------------------------------------------------------
+// outline.js — click -> page corners + paper colour model (port of outline.py)
+// Input: RGB Mat (CV_8UC3) at full resolution, click in full-res px.
+// ---------------------------------------------------------------------------
+const OUTLINE_W = 480;
+
+function orderCorners(q) {
+  const P = [0, 1, 2, 3].map(i => [q[2 * i], q[2 * i + 1]]);
+  const s = P.map(p => p[0] + p[1]), d = P.map(p => p[1] - p[0]);
+  const am = (a, f) => a.indexOf(f(...a));
+  const tl = P[am(s, Math.min)], br = P[am(s, Math.max)], tr = P[am(d, Math.min)], bl = P[am(d, Math.max)];
+  const out = [tl, tr, br, bl];
+  const uniq = new Set(out.map(p => p.join(',')));
+  if (uniq.size < 4) {
+    const cx = P.reduce((a, p) => a + p[0], 0) / 4, cy = P.reduce((a, p) => a + p[1], 0) / 4;
+    P.sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+    let k = 0; for (let i = 1; i < 4; i++) if (P[i][0] + P[i][1] < P[k][0] + P[k][1]) k = i;
+    return new Float64Array([...P.slice(k), ...P.slice(0, k)].flat());
+  }
+  return new Float64Array(out.flat());
+}
+function lineIntersect(l1, l2) {
+  const [vx1, vy1, x1, y1] = l1, [vx2, vy2, x2, y2] = l2;
+  const det = vx1 * (-vy2) - (-vx2) * vy1;
+  if (Math.abs(det) < 1e-9) return null;
+  const t = ((x2 - x1) * (-vy2) - (-vx2) * (y2 - y1)) / det;
+  return [x1 + t * vx1, y1 + t * vy1];
+}
+function sampleBilinear(img, w, h, x, y) {
+  x = Math.min(Math.max(x, 0), w - 1.001); y = Math.min(Math.max(y, 0), h - 1.001);
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+  return img[i] * (1 - fx) * (1 - fy) + img[i + 1] * fx * (1 - fy) + img[i + w] * (1 - fx) * fy + img[i + w + 1] * fx * fy;
+}
+function sideScore(a, b, ctr, gmag, dist, w, h, n = 60) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy);
+  if (L < 10) return -1e9;
+  const ux = dx / L, uy = dy / L; let nx = -uy, ny = ux;
+  if (nx * ((a[0] + b[0]) / 2 - ctr[0]) + ny * ((a[1] + b[1]) / 2 - ctr[1]) < 0) { nx = -nx; ny = -ny; }
+  let cnt = 0, s = 0, neg = 0;
+  for (let k = 0; k < n; k++) {
+    const t = 0.05 + 0.9 * k / (n - 1), px = a[0] + t * dx, py = a[1] + t * dy;
+    if (px < 0 || py < 0 || px >= w || py >= h) continue;
+    cnt++;
+    const g = sampleBilinear(gmag, w, h, px, py);
+    const din = sampleBilinear(dist, w, h, px - 4 * nx, py - 4 * ny), dout = sampleBilinear(dist, w, h, px + 4 * nx, py + 4 * ny);
+    const c = Math.min(Math.max((dout - din) / 10, -1), 1);
+    s += g * Math.max(c, 0); neg += g * Math.max(-c, 0);
+  }
+  if (cnt < 0.3 * n) return 0;
+  return (s - 0.3 * neg) / cnt;
+}
+function refineSides(quad, gmag, dist, w, h) {
+  const ctr = [(quad[0] + quad[2] + quad[4] + quad[6]) / 4, (quad[1] + quad[3] + quad[5] + quad[7]) / 4];
+  const R = Math.round(0.06 * Math.max(w, h)), lines = [];
+  for (let i = 0; i < 4; i++) {
+    const a = [quad[2 * i], quad[2 * i + 1]], b = [quad[2 * ((i + 1) % 4)], quad[2 * ((i + 1) % 4) + 1]];
+    const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy) || 1, ux = dx / L, uy = dy / L, nx = -uy, ny = ux;
+    const onB = [a, b].every(p => Math.min(p[0], p[1], w - 1 - p[0], h - 1 - p[1]) < 3);
+    let best = [a, b], bs = sideScore(a, b, ctr, gmag, dist, w, h);
+    if (!onB) for (let oa = -R; oa <= R; oa += 2) for (let ob = -R; ob <= R; ob += 2) {
+      const aa = [a[0] + oa * nx, a[1] + oa * ny], bb = [b[0] + ob * nx, b[1] + ob * ny];
+      const sc = sideScore(aa, bb, ctr, gmag, dist, w, h);
+      if (sc > bs + 1e-6) { bs = sc; best = [aa, bb]; }
+    }
+    const [aa, bb] = best; const ddx = bb[0] - aa[0], ddy = bb[1] - aa[1], LL = Math.hypot(ddx, ddy) || 1;
+    lines.push([ddx / LL, ddy / LL, aa[0], aa[1]]);
+  }
+  const out = [];
+  for (let i = 0; i < 4; i++) { const p = lineIntersect(lines[(i + 3) % 4], lines[i]); out.push(...(p || [quad[2 * i], quad[2 * i + 1]])); }
+  const o = new Float64Array(out);
+  let maxMove = 0; for (let i = 0; i < 4; i++) maxMove = Math.max(maxMove, Math.hypot(o[2 * i] - quad[2 * i], o[2 * i + 1] - quad[2 * i + 1]));
+  return (G.quadConvex(o) && maxMove < 0.2 * w) ? o : quad;
+}
+
+function findPage(rgbFull, clickX, clickY) {
+  const W0 = rgbFull.cols, H0 = rgbFull.rows, s = OUTLINE_W / W0;
+  const w = OUTLINE_W, h = Math.round(H0 * s);
+  const del = [];
+  const M = (m) => { del.push(m); return m; };
+  try {
+    const small = M(new cv.Mat()); cv.resize(rgbFull, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+    const sx = Math.min(Math.max(Math.round(clickX * s), 1), w - 2), sy = Math.min(Math.max(Math.round(clickY * s), 1), h - 2);
+    const closed = M(new cv.Mat());
+    const k7 = M(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7)));
+    cv.morphologyEx(small, closed, cv.MORPH_CLOSE, k7); cv.medianBlur(closed, closed, 5);
+    const labU = M(new cv.Mat()); cv.cvtColor(closed, labU, cv.COLOR_RGB2Lab);
+    const lab = labU.data, N = w * h;
+    const ch = [[], [], []];
+    for (let y = Math.max(0, sy - 5); y <= Math.min(h - 1, sy + 5); y++) for (let x = Math.max(0, sx - 5); x <= Math.min(w - 1, sx + 5); x++) for (let c = 0; c < 3; c++) ch[c].push(lab[(y * w + x) * 3 + c]);
+    const med = a => { a.sort((p, q) => p - q); return a[a.length >> 1]; };
+    const c0 = [med(ch[0]), med(ch[1]), med(ch[2])];
+    const dist = new Float32Array(N);
+    for (let i = 0; i < N; i++) { const l = lab[3 * i] - c0[0], A = lab[3 * i + 1] - c0[1], B = lab[3 * i + 2] - c0[2]; dist[i] = Math.sqrt(0.35 * l * l + A * A + B * B); }
+    // edge strength: Lab gradient of the closed image, plus lightness steps of a lightly smoothed image
+    const sobelMag = (src3, weights) => {
+      const chans = M(new cv.MatVector()); cv.split(src3, chans);
+      const mag = new Float32Array(N);
+      for (let c = 0; c < 3; c++) {
+        const f = M(new cv.Mat()); chans.get(c).convertTo(f, cv.CV_32F);
+        const gx = M(new cv.Mat()), gy = M(new cv.Mat());
+        cv.Sobel(f, gx, cv.CV_32F, 1, 0, 3); cv.Sobel(f, gy, cv.CV_32F, 0, 1, 3);
+        const X = gx.data32F, Y = gy.data32F, wt = weights[c];
+        for (let i = 0; i < N; i++) mag[i] += wt * (X[i] * X[i] + Y[i] * Y[i]);
+      }
+      for (let i = 0; i < N; i++) mag[i] = Math.sqrt(mag[i]);
+      return mag;
+    };
+    const mag = sobelMag(labU, [0.35, 1, 1]);
+    const smallMed = M(new cv.Mat()); cv.medianBlur(small, smallMed, 3);
+    const labS = M(new cv.Mat()); cv.cvtColor(smallMed, labS, cv.COLOR_RGB2Lab);
+    const magL = sobelMag(labS, [1, 1, 1]);
+    const barrier = new Uint8Array(N);
+    for (let i = 0; i < N; i++) barrier[i] = (mag[i] > 60 || (magL[i] > 45 && mag[i] > 25)) ? 1 : 0;
+    for (let y = sy - 2; y <= sy + 2; y++) for (let x = sx - 2; x <= sx + 2; x++) barrier[y * w + x] = 0;
+    // grow region at several thresholds; keep the most rectangle-like big one
+    const ths = [4, 6, 8, 10, 13, 16, 20, 25, 31, 38], cands = [];
+    for (const t of ths) {
+      const bin = new Uint8Array(N); for (let i = 0; i < N; i++) bin[i] = (dist[i] < t && !barrier[i]) ? 1 : 0;
+      const bm = cv.matFromArray(h, w, cv.CV_8U, bin), lab2 = new cv.Mat(), st = new cv.Mat(), ce = new cv.Mat();
+      cv.connectedComponentsWithStats(bm, lab2, st, ce, 4, cv.CV_32S);
+      const kk = lab2.data32S[sy * w + sx];
+      if (kk > 0) {
+        const area = st.data32S[kk * 5 + 4];
+        if (area >= 0.01 * N && area <= 0.97 * N) {
+          const reg = new Uint8Array(N), L2 = lab2.data32S; for (let i = 0; i < N; i++) reg[i] = L2[i] === kk ? 1 : 0;
+          const rm = cv.matFromArray(h, w, cv.CV_8U, reg), cs = new cv.MatVector(), hi = new cv.Mat();
+          cv.findContours(rm, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+          let bi = 0, ba = 0; for (let i = 0; i < cs.size(); i++) { const a = cv.contourArea(cs.get(i)); if (a > ba) { ba = a; bi = i; } }
+          const hull = new cv.Mat(); cv.convexHull(cs.get(bi), hull, false, true);
+          let sol = ba / Math.max(cv.contourArea(hull), 1);
+          let tb = 0; const side = (arr) => arr.reduce((a, v) => a + v, 0) / arr.length;
+          const top = [], bot = [], lef = [], rig = [];
+          for (let x = 0; x < w; x++) { top.push(reg[x]); bot.push(reg[(h - 1) * w + x]); }
+          for (let y = 0; y < h; y++) { lef.push(reg[y * w]); rig.push(reg[y * w + w - 1]); }
+          tb = Math.max(side(top), side(bot), side(lef), side(rig));
+          if (tb > 0.3) sol -= 0.15 * tb;
+          cands.push({ t, area, sol, reg });
+          rm.delete(); cs.delete(); hi.delete(); hull.delete();
+        }
+      }
+      bm.delete(); lab2.delete(); st.delete(); ce.delete();
+    }
+    if (!cands.length) return null;
+    const amax = Math.max(...cands.map(c => c.area));
+    const big = cands.filter(c => c.area >= 0.6 * amax);
+    big.sort((p, q) => (Math.round(q.sol * 100) - Math.round(p.sol * 100)) || (q.area - p.area));
+    let mask = big[0].reg;
+    // GrabCut refinement, accepted only as a refinement
+    try {
+      const reg8 = cv.matFromArray(h, w, cv.CV_8U, mask);
+      const dil = new cv.Mat(), ero = new cv.Mat();
+      const e13 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(13, 13)), e21 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(21, 21));
+      cv.dilate(reg8, dil, e13); cv.erode(reg8, ero, e21);
+      const gc = new cv.Mat(h, w, cv.CV_8U, new cv.Scalar(cv.GC_PR_BGD)); const gd = gc.data, dd = dil.data, ed = ero.data;
+      for (let i = 0; i < N; i++) { if (dd[i]) gd[i] = cv.GC_PR_FGD; if (ed[i]) gd[i] = cv.GC_FGD; }
+      for (let y = sy - 6; y <= sy + 6; y++) for (let x = sx - 6; x <= sx + 6; x++) if ((x - sx) ** 2 + (y - sy) ** 2 <= 36 && x >= 0 && y >= 0 && x < w && y < h) gd[y * w + x] = cv.GC_FGD;
+      const bgm = new cv.Mat(), fgm = new cv.Mat(), rect = new cv.Rect(0, 0, 1, 1);
+      cv.grabCut(closed, gc, rect, bgm, fgm, 4, cv.GC_INIT_WITH_MASK);
+      const fg = new Uint8Array(N), gd2 = gc.data; for (let i = 0; i < N; i++) fg[i] = (gd2[i] === cv.GC_FGD || gd2[i] === cv.GC_PR_FGD) ? 1 : 0;
+      const fm = cv.matFromArray(h, w, cv.CV_8U, fg), l3 = new cv.Mat(), s3 = new cv.Mat(), c3 = new cv.Mat();
+      cv.connectedComponentsWithStats(fm, l3, s3, c3, 4, cv.CV_32S);
+      const kk = l3.data32S[sy * w + sx], msum = mask.reduce((a, v) => a + v, 0);
+      if (kk > 0) { const ar = s3.data32S[kk * 5 + 4]; if (ar > 0.7 * msum && ar < 1.35 * msum) { const L3 = l3.data32S; mask = new Uint8Array(N); for (let i = 0; i < N; i++) mask[i] = L3[i] === kk ? 1 : 0; } }
+      [reg8, dil, ero, e13, e21, gc, bgm, fgm, fm, l3, s3, c3].forEach(m => m.delete());
+    } catch (e) { /* keep threshold region */ }
+    const mm = M(cv.matFromArray(h, w, cv.CV_8U, mask));
+    const k9 = M(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(9, 9)));
+    cv.morphologyEx(mm, mm, cv.MORPH_CLOSE, k9);
+    const cs = M(new cv.MatVector()), hi = M(new cv.Mat());
+    cv.findContours(mm, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+    let bi = 0, ba = 0; for (let i = 0; i < cs.size(); i++) { const a = cv.contourArea(cs.get(i)); if (a > ba) { ba = a; bi = i; } }
+    const filledM = M(cv.Mat.zeros(h, w, cv.CV_8U)); cv.drawContours(filledM, cs, bi, new cv.Scalar(1), -1);
+    const filled = filledM.data.slice();
+    const hull = M(new cv.Mat()); cv.convexHull(cs.get(bi), hull, false, true);
+    let quad = null; const peri = cv.arcLength(hull, true);
+    for (let e = 0.01; e <= 0.12 && !quad; e += 0.005) {
+      const ap = new cv.Mat(); cv.approxPolyDP(hull, ap, e * peri, true);
+      if (ap.rows === 4) quad = new Float64Array(Array.from(ap.data32S));
+      ap.delete();
+    }
+    if (!quad) {
+      const r = cv.minAreaRect(hull); const pts = cv.RotatedRect.points(r);
+      quad = new Float64Array(pts.flatMap(p => [p.x, p.y]));
+    }
+    quad = orderCorners(quad);
+    // side refinement against gradient + page-likeness, kept only if it agrees with the region
+    const gray = M(new cv.Mat()); cv.cvtColor(small, gray, cv.COLOR_RGB2GRAY); cv.GaussianBlur(gray, gray, new cv.Size(3, 3), 0);
+    const gf = M(new cv.Mat()); gray.convertTo(gf, cv.CV_32F);
+    const gxs = M(new cv.Mat()), gys = M(new cv.Mat()); cv.Sobel(gf, gxs, cv.CV_32F, 1, 0, 3); cv.Sobel(gf, gys, cv.CV_32F, 0, 1, 3);
+    const gmag = new Float32Array(N), GX = gxs.data32F, GY = gys.data32F;
+    for (let i = 0; i < N; i++) gmag[i] = Math.sqrt(GX[i] * GX[i] + GY[i] * GY[i] + (mag[i] * 0.5) ** 2);
+    const refined = refineSides(quad, gmag, dist, w, h);
+    const iou = (q) => {
+      const m = cv.Mat.zeros(h, w, cv.CV_8U); const pv = cv.matFromArray(4, 1, cv.CV_32SC2, Array.from(q).map(Math.round));
+      cv.fillConvexPoly(m, pv, new cv.Scalar(1)); const md = m.data; let inter = 0, uni = 0;
+      for (let i = 0; i < N; i++) { const a = md[i], b = filled[i]; if (a && b) inter++; if (a || b) uni++; }
+      m.delete(); pv.delete(); return inter / Math.max(uni, 1);
+    };
+    if (iou(refined) >= iou(quad) - 0.03) quad = refined;
+    const mx = 0.03 * w, my = 0.03 * h;
+    let partial = false;
+    for (let i = 0; i < 4; i++) if (quad[2 * i] < -mx || quad[2 * i + 1] < -my || quad[2 * i] > w - 1 + mx || quad[2 * i + 1] > h - 1 + my) partial = true;
+    let touch = 0; { const sides = [[], [], [], []]; for (let x = 0; x < w; x++) { sides[0].push(filled[x]); sides[1].push(filled[(h - 1) * w + x]); } for (let y = 0; y < h; y++) { sides[2].push(filled[y * w]); sides[3].push(filled[y * w + w - 1]); } touch = Math.max(...sides.map(a => a.reduce((p, v) => p + v, 0) / a.length)); }
+    if (touch > 0.5) partial = true;
+    // paper colour from the sheet's interior
+    const inner = cv.Mat.zeros(h, w, cv.CV_8U); const pv = cv.matFromArray(4, 1, cv.CV_32SC2, Array.from(quad).map(Math.round));
+    cv.fillConvexPoly(inner, pv, new cv.Scalar(1)); const k15 = cv.Mat.ones(15, 15, cv.CV_8U); cv.erode(inner, inner, k15);
+    const ind = inner.data; const L = [[], [], []]; const lab3 = labU.data;
+    for (let i = 0; i < N; i += 2) if (ind[i] && filled[i]) for (let c = 0; c < 3; c++) L[c].push(lab3[3 * i + c]);
+    let pageLab = c0, pageTol = 6;
+    if (L[0].length > 100) {
+      pageLab = [med(L[0].slice()), med(L[1].slice()), med(L[2].slice())];
+      const dd = [];
+      for (let i = 0; i < N; i += 2) if (ind[i] && filled[i]) { const l = lab3[3 * i] - pageLab[0], A = lab3[3 * i + 1] - pageLab[1], B = lab3[3 * i + 2] - pageLab[2]; dd.push(Math.sqrt(0.35 * l * l + A * A + B * B)); }
+      dd.sort((a, b) => a - b); pageTol = Math.min(Math.max(dd[Math.floor(0.8 * dd.length)], 1), 8);
+    }
+    inner.delete(); pv.delete(); k15.delete();
+    const quadFull = quad.map(v => v / s);
+    return { quad: quadFull, partial, pageLab, pageTol };
+  } finally {
+    del.forEach(m => { try { m.delete(); } catch (e) { } });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// tracker.js — page tracker state machine (port of tracker.py)
+// States: IDLE, TRACKING, COASTING, SEARCHING, CONFIRMING
+// ---------------------------------------------------------------------------
+const TP = {
+  trackW: 640, kltWin: 21, kltLevels: 3, fbMax: 1.0,
+  maxPoints: 150, minPoints: 70, redetectEvery: 8, ransacThresh: 3.0,
+  eccIters: [12, 6], nccKeep: 0.30, nccUpdate: 0.55, nccRelock: 0.42,
+  relockMinInliers: 15, relockSpread: 0.10, relockCells: 3, confirmFrames: 4,
+  coastMax: 6, updateEvery: 10, meshEvery: 3, indexEvery: 15, outOfViewFrac: 0.015, eccL1Every: 5, valL1Every: 3,
+};
+
+class Tracker {
+  constructor(params = {}) {
+    this.p = Object.assign({}, TP, params);
+    this.state = 'IDLE'; this.mem = null; this.mesh = null; this.frameIdx = -1;
+    this.orbQ = new cv.ORB(1200, 1.2, 8, 19, 0, 2, 0, 19, 6);
+    this.clahe = new cv.CLAHE(2.5, new cv.Size(8, 8));
+    this.bf = new cv.BFMatcher(cv.NORM_HAMMING, false);
+    this.poses = []; this.hypI = 0; this.prevG = null; this.cur = null;
+    this.ptsImg = new Float32Array(0); this.ptsPage = new Float32Array(0); this.good = new Uint8Array(0);
+    this.timing = {};
+  }
+  // ---------------- frame preparation ----------------
+  prep(rgba) {   // rgba: cv.Mat CV_8UC4 at full resolution (owned by caller)
+    if (this.cur) { ['full', 'l1', 'l2'].forEach(k => this.cur[k] && this.cur[k].delete()); if (this.cur.g !== this.prevG) this.cur.g.delete(); }
+    const full = new cv.Mat(); cv.cvtColor(rgba, full, cv.COLOR_RGBA2GRAY);
+    this.k = this.p.trackW / full.cols;
+    const th = Math.round(full.rows * this.k);
+    const g = new cv.Mat(); cv.resize(full, g, new cv.Size(this.p.trackW, th), 0, 0, cv.INTER_AREA);
+    const l1 = new cv.Mat(), l2 = new cv.Mat(); cv.pyrDown(g, l1); cv.pyrDown(l1, l2);
+    this.fullSize = [full.cols, full.rows]; this.size = [this.p.trackW, th];
+    this.rgba = rgba;
+    this.cur = { full, g, l1, l2 };
+    return this.cur;
+  }
+  lv(L) { return L === 0 ? this.cur.g : (L === 1 ? this.cur.l1 : this.cur.l2); }
+  toFull(H) { return G.mul3(G.diag(1 / this.k, 1 / this.k), H); }
+  fromFull(Hf) { return G.mul3(G.diag(this.k, this.k), Hf); }
+  _setPrev() { if (this.prevG && this.prevG !== this.cur.g) this.prevG.delete(); this.prevG = this.cur.g; }
+
+  // paper-coloured pixels (ink removed): excludes fingers, faces, most backgrounds
+  paperMask(workW = 480) {
+    if (!this.pageLab || !this.rgba) return null;
+    const s = workW / this.rgba.cols, h = Math.round(this.rgba.rows * s);
+    const small = new cv.Mat(), rgb = new cv.Mat(), closed = new cv.Mat(), lab = new cv.Mat();
+    cv.resize(this.rgba, small, new cv.Size(workW, h), 0, 0, cv.INTER_AREA);
+    cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
+    const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(9, 9));
+    cv.morphologyEx(rgb, closed, cv.MORPH_CLOSE, k); cv.medianBlur(closed, closed, 5);
+    cv.cvtColor(closed, lab, cv.COLOR_RGB2Lab);
+    const L = lab.data, c = this.pageLab, thr = Math.max(1.8 * this.pageTol, 20), N = workW * h;
+    const m = new cv.Mat(h, workW, cv.CV_8U); const md = m.data;
+    for (let i = 0; i < N; i++) { const a = L[3 * i] - c[0], b = L[3 * i + 1] - c[1], cc = L[3 * i + 2] - c[2]; md[i] = Math.sqrt(0.15 * a * a + b * b + cc * cc) < thr ? 255 : 0; }
+    const e = cv.Mat.ones(9, 9, cv.CV_8U); cv.erode(m, m, e);
+    [small, rgb, closed, lab, k, e].forEach(x => x.delete());
+    return { mask: m, scale: s };
+  }
+
+  // ---------------- start ----------------
+  start(quadFull, aspect, pageLab, pageTol) {
+    this.pageLab = pageLab || null; this.pageTol = pageTol || 6;
+    if (this.mem) this.mem.dispose();
+    this.mem = new PageMemory(aspect);
+    this.mesh = new Mesh(this.mem.w0, this.mem.h0);
+    const Hf = G.quadToQuad(this.mem.corners(), quadFull);
+    const pm = this.paperMask();
+    this.mem.update(this.cur.full, Hf, 0.5, { force: true, paperMask: pm && pm.mask, maskScale: pm && pm.scale });
+    if (pm) pm.mask.delete();
+    this.mem.buildIndex();
+    this.frameIdx = 0; this.lapRef = null; this.lastUpdate = 0; this.lastIndex = 0; this.coast = 0; this.confirm = 0; this.poses = [];
+    const H = this.fromFull(Hf);
+    this._enterTracking(H);
+    this.state = 'TRACKING';
+    return this._result(H, { reason: 'start' });
+  }
+  _enterTracking(H) {
+    this.H = H; this.Hhist = [H, H];
+    this.ptsImg = new Float32Array(0); this.ptsPage = new Float32Array(0); this.good = new Uint8Array(0);
+    this._setPrev();
+    this._redetect(this.cur.g, H);
+  }
+  _pageMask(H, erode) {
+    const [w, h] = this.size, q = G.applyH(H, this.mem.corners());
+    const m = cv.Mat.zeros(h, w, cv.CV_8U);
+    const pv = cv.matFromArray(4, 1, cv.CV_32SC2, Array.from(q).map(v => Math.round(Math.max(-1e6, Math.min(1e6, v)))));
+    cv.fillConvexPoly(m, pv, new cv.Scalar(255)); pv.delete();
+    if (erode) { const k = cv.Mat.ones(erode, erode, cv.CV_8U); cv.erode(m, m, k); k.delete(); }
+    return m;
+  }
+  _redetect(g, H) {
+    const want = this.p.maxPoints - (this.ptsImg.length >> 1);
+    if (want < 20) return;
+    const m = this._pageMask(H, 8);
+    const pm = this.paperMask();
+    if (pm) { const r = new cv.Mat(); cv.resize(pm.mask, r, new cv.Size(this.size[0], this.size[1]), 0, 0, cv.INTER_NEAREST); cv.bitwise_and(m, r, m); r.delete(); pm.mask.delete(); }
+    for (let i = 0; i < this.ptsImg.length; i += 2) cv.circle(m, new cv.Point(Math.round(this.ptsImg[i]), Math.round(this.ptsImg[i + 1])), 7, new cv.Scalar(0), -1);
+    const det = new cv.GFTTDetector(want, 0.005, 7, 5, false, 0.04), kv = new cv.KeyPointVector();
+    det.detect(g, kv, m);
+    const c = []; for (let i = 0; i < kv.size(); i++) { const p = kv.get(i).pt; c.push(p.x, p.y); }
+    kv.delete(); det.delete(); m.delete();
+    if (!c.length) return;
+    const pp = this.mesh.undeform(G.applyH(G.inv3(H), c));
+    const ni = [], np_ = [];
+    for (let i = 0; i < c.length; i += 2) if (pp[i] > 2 && pp[i + 1] > 2 && pp[i] < this.mem.w0 - 2 && pp[i + 1] < this.mem.h0 - 2) { ni.push(c[i], c[i + 1]); np_.push(pp[i], pp[i + 1]); }
+    const a = new Float32Array(this.ptsImg.length + ni.length); a.set(this.ptsImg); a.set(ni, this.ptsImg.length); this.ptsImg = a;
+    const b = new Float32Array(this.ptsPage.length + np_.length); b.set(this.ptsPage); b.set(np_, this.ptsPage.length); this.ptsPage = b;
+    const gg = new Uint8Array(this.ptsImg.length >> 1); gg.fill(1); this.good = gg;
+  }
+  _predict(damp) {
+    const c = this.mem.corners(), c1 = G.applyH(this.Hhist[1], c), c0 = G.applyH(this.Hhist[0], c);
+    const cp = c1.map((v, i) => v + damp * (v - c0[i]));
+    return G.quadToQuad(c, cp);
+  }
+  _localScale(H, w, h) {
+    const pc = G.applyH(G.inv3(H), [w / 2, h / 2]);
+    const x = Math.min(Math.max(pc[0], 0), this.mem.w0), y = Math.min(Math.max(pc[1], 0), this.mem.h0);
+    return Math.sqrt(Math.max(G.jacobian(H, x, y).det, 1e-12));
+  }
+  _speed() {
+    const [w, h] = this.size, pts = [];
+    for (const fy of [0.2, 0.5, 0.8]) for (const fx of [0.2, 0.5, 0.8]) pts.push(fx * w, fy * h);
+    const p = G.applyH(G.inv3(this.Hhist[0]), pts), q = G.applyH(this.Hhist[1], p);
+    const d = []; for (let i = 0; i < pts.length; i += 2) d.push(Math.hypot(q[i] - pts[i], q[i + 1] - pts[i + 1]));
+    d.sort((a, b) => a - b); return d[d.length >> 1];
+  }
+  // ---------------- whole-image alignment (ECC) ----------------
+  _ecc(H0, levels, iters) {
+    levels = levels || [2, 1]; iters = iters || this.p.eccIters;
+    let H = H0, rho = null;
+    for (let li = 0; li < levels.length; li++) {
+      const L = levels[li], s = 0.5 ** L, img = this.lv(L), w = img.cols, h = img.rows;
+      const HL = G.mul3(G.diag(s, s), H);
+      const sc = this._localScale(HL, w, h);
+      let tq = performance.now();
+      const { img: tmpl, val } = this.mem.render(HL, w, h, sc, this.mesh);
+      this.timing['eccRender' + L] = performance.now() - tq; tq = performance.now();
+      const k5 = cv.Mat.ones(5, 5, cv.CV_8U); cv.erode(val, val, k5); k5.delete();
+      if (cv.countNonZero(val) < 0.04 * w * h) { tmpl.delete(); val.delete(); return [H, null]; }
+      const sig = L >= 2 ? 2 : (L === 1 ? 3 : 4);
+      const mask = structureMask(tmpl, val, sig);
+      const a = lcn(tmpl, sig), b = lcn(img, sig);
+      this.timing['eccPrep' + L] = performance.now() - tq; tq = performance.now();
+      // ECC throws on uncorrelated input, and repeated throws can wedge the WASM module:
+      // only run it when the starting pose already correlates
+      const n0 = nccMasked(a, b, mask);
+      if (n0 === null || n0 < 0.08) { [tmpl, val, mask, a, b].forEach(m => m.delete()); return [H, null]; }
+      tq = performance.now();
+      const al = G.alignIC(a.data32F, b.data32F, mask.data, w, h, iters[li], L === 0 ? 2 : 1);
+      this.timing['eccCore' + L] = performance.now() - tq;
+      [tmpl, val, mask, a, b].forEach(m => m.delete());
+      if (!al.W || al.rho === null || !isFinite(al.rho) || al.rho < 0.05) return [H, null];
+      const r = al.rho, Wd = al.W;
+      const Hn = G.norm(G.mul3(G.diag(1 / s, 1 / s), G.mul3(new Float64Array(Wd), HL)));
+      const ctr = [this.size[0] / 2, this.size[1] / 2], pc = G.applyH(G.inv3(H), ctr), np = G.applyH(Hn, pc);
+      const dd = Math.hypot(np[0] - ctr[0], np[1] - ctr[1]);
+      if (!isFinite(dd) || dd > 0.25 * this.size[0]) return [H, null];
+      H = Hn; rho = r;
+    }
+    return [H, rho];
+  }
+  _validate(H, level) {
+    const s = 0.5 ** level, img = this.lv(level), w = img.cols, h = img.rows;
+    const HL = G.mul3(G.diag(s, s), H);
+    const { img: tmpl, val } = this.mem.render(HL, w, h, this._localScale(HL, w, h), this.mesh);
+    const k5 = cv.Mat.ones(5, 5, cv.CV_8U); cv.erode(val, val, k5); k5.delete();
+    const sig = level >= 2 ? 2 : (level === 1 ? 3 : 4);
+    const mask = structureMask(tmpl, val, sig), a = lcn(tmpl, sig), b = lcn(img, sig);
+    const n = nccMasked(a, b, mask);
+    [tmpl, val, mask, a, b].forEach(m => m.delete());
+    return n;
+  }
+  // ---------------- page edges ----------------
+  _edges(H, R) {
+    const g = this.cur.g, w = g.cols, h = g.rows;
+    const gs = new cv.Mat(); cv.GaussianBlur(g, gs, new cv.Size(5, 5), 1.2); const D = gs.data;
+    const c = this.mem.corners(), Pp = [], Qq = [], Nn = [], Wt = [];
+    const n = 24;
+    for (let i = 0; i < 4; i++) {
+      const ax = c[2 * i], ay = c[2 * i + 1], bx = c[2 * ((i + 1) % 4)], by = c[2 * ((i + 1) % 4) + 1];
+      const L = Math.hypot(bx - ax, by - ay), dx = (bx - ax) / L * 4, dy = (by - ay) / L * 4;
+      for (let k = 0; k < n; k++) {
+        const t = 0.05 + 0.9 * k / (n - 1), px = ax + t * (bx - ax), py = ay + t * (by - ay);
+        const pd = this.mesh.deform([px, py]), q = G.applyH(H, pd);
+        if (!(q[0] > R + 2 && q[0] < w - R - 3 && q[1] > R + 2 && q[1] < h - R - 3)) continue;
+        const qa = G.applyH(H, this.mesh.deform([px + dx, py + dy])), qb = G.applyH(H, this.mesh.deform([px - dx, py - dy]));
+        let tx = qa[0] - qb[0], ty = qa[1] - qb[1]; const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+        const nx = -ty, ny = tx;
+        const prof = []; for (let o = -R; o <= R; o++) prof.push(sampleBilinear(D, w, h, q[0] + nx * o, q[1] + ny * o));
+        let bj = -1, bm = 0; const der = [];
+        for (let j = 1; j < prof.length - 1; j++) { const v = Math.abs(prof[j + 1] - prof[j - 1]) * 0.5; der.push(v); }
+        for (let j = 0; j < der.length; j++) if (der[j] > bm) { bm = der[j]; bj = j; }
+        if (bm <= 5 || bj <= 0 || bj >= der.length - 1) continue;
+        const y0 = der[bj - 1], y1 = der[bj], y2 = der[bj + 1], den = y0 - 2 * y1 + y2;
+        const sub = Math.abs(den) > 1e-6 ? Math.max(-1, Math.min(1, 0.5 * (y0 - y2) / den)) : 0;
+        const off = (bj + 1 - R) + sub;
+        Pp.push(pd[0], pd[1]); Qq.push(q[0] + nx * off, q[1] + ny * off); Nn.push(nx, ny); Wt.push(Math.min(bm / 20, 1));
+      }
+    }
+    gs.delete();
+    return Pp.length ? { src: new Float64Array(Pp), dst: new Float64Array(Qq), nrm: new Float64Array(Nn), w: new Float64Array(Wt) } : null;
+  }
+  // ---------------- one tracking step ----------------
+  _trackStep() {
+    const p = this.p, info = {}, g = this.cur.g;
+    const Hpred = this._predict(this.state !== 'COASTING' ? 0.8 : 0.5);
+    let Hklt = null, nInl = 0, inlMask = null, pdef = null;
+    const N = this.ptsImg.length >> 1;
+    let t0 = performance.now();
+    if (N >= 8) {
+      pdef = this.mesh.deform(this.ptsPage);
+      const init = G.applyH(Hpred, pdef);
+      const P0 = cv.matFromArray(N, 1, cv.CV_32FC2, Array.from(this.ptsImg));
+      const P1 = cv.matFromArray(N, 1, cv.CV_32FC2, Array.from(init));
+      const st = new cv.Mat(), er = new cv.Mat(), st2 = new cv.Mat(), er2 = new cv.Mat();
+      const crit = new cv.TermCriteria(cv.TermCriteria_COUNT + cv.TermCriteria_EPS, 30, 0.01), ws = new cv.Size(p.kltWin, p.kltWin);
+      cv.calcOpticalFlowPyrLK(this.prevG, g, P0, P1, st, er, ws, p.kltLevels, crit, cv.OPTFLOW_USE_INITIAL_FLOW, 1e-4);
+      const PB = P0.clone();
+      cv.calcOpticalFlowPyrLK(g, this.prevG, P1, PB, st2, er2, ws, p.kltLevels, crit, cv.OPTFLOW_USE_INITIAL_FLOW, 1e-4);
+      const q = Float32Array.from(P1.data32F), qb = PB.data32F, s1 = st.data, s2 = st2.data;
+      const good = new Uint8Array(N); let ng = 0;
+      for (let i = 0; i < N; i++) { const fb = Math.hypot(qb[2 * i] - this.ptsImg[2 * i], qb[2 * i + 1] - this.ptsImg[2 * i + 1]); good[i] = (s1[i] && s2[i] && fb < p.fbMax) ? 1 : 0; ng += good[i]; }
+      [P0, P1, st, er, st2, er2, PB].forEach(m => m.delete());
+      this.ptsImg = q; this.good = good;
+      if (ng >= 10) {
+        const gs = [], gd = [], gi = [];
+        for (let i = 0; i < N; i++) if (good[i]) { gs.push(pdef[2 * i], pdef[2 * i + 1]); gd.push(q[2 * i], q[2 * i + 1]); gi.push(i); }
+        const S = cv.matFromArray(ng, 1, cv.CV_32FC2, gs), D = cv.matFromArray(ng, 1, cv.CV_32FC2, gd), msk = new cv.Mat();
+        let Hk = null;
+        try { Hk = cv.findHomography(S, D, cv.USAC_MAGSAC, p.ransacThresh, msk, 500, 0.995); } catch (e) { Hk = null; }
+        if (Hk && Hk.rows === 3) {
+          const md = msk.data; const inl = new Uint8Array(N);
+          for (let j = 0; j < gi.length; j++) if (md[j]) { inl[gi[j]] = 1; nInl++; }
+          if (nInl >= 10) { Hklt = Float64Array.from(Hk.data64F); inlMask = inl; }
+        }
+        if (Hk) Hk.delete(); S.delete(); D.delete(); msk.delete();
+      }
+    } else this.good = new Uint8Array(N);
+    this.timing.klt = performance.now() - t0;
+    info.nPts = N; info.nInl = nInl;
+    let H0 = Hpred;
+    if (Hklt && nInl >= 25) H0 = Hklt;
+    else if (Hklt) {
+      const c = this.mem.corners(), a = G.applyH(Hklt, c), b = G.applyH(Hpred, c), d = [];
+      for (let i = 0; i < 4; i++) d.push(Math.hypot(a[2 * i] - b[2 * i], a[2 * i + 1] - b[2 * i + 1]));
+      d.sort((x, y) => x - y); if ((d[1] + d[2]) / 2 < 40) H0 = Hklt;
+    }
+    t0 = performance.now();
+    const eccLevels = (this.frameIdx % p.eccL1Every === 0 || nInl < 40 || this.state !== 'TRACKING') ? [2, 1] : [2];
+    const [Hecc, rho] = this._ecc(H0, eccLevels, eccLevels.length === 2 ? p.eccIters : [p.eccIters[0]]);
+    this.timing.ecc = performance.now() - t0;
+    info.eccRho = rho;
+    t0 = performance.now();
+    const src = [], dst = [], ww = [];
+    if (inlMask) for (let i = 0; i < N; i++) if (inlMask[i]) { src.push(pdef[2 * i], pdef[2 * i + 1]); dst.push(this.ptsImg[2 * i], this.ptsImg[2 * i + 1]); ww.push(1); }
+    const Hb = rho !== null ? Hecc : H0;
+    if (rho !== null && rho > 0.2) {
+      const Hi = G.inv3(Hecc), fp = [], pp = [];
+      for (const fy of [0.08, 0.248, 0.416, 0.584, 0.752, 0.92]) for (const fx of [0.08, 0.248, 0.416, 0.584, 0.752, 0.92]) fp.push(fx * this.size[0], fy * this.size[1]);
+      const q = G.applyH(Hi, fp); let nok = 0; const ok = [];
+      for (let i = 0; i < q.length; i += 2) { const o = q[i] > 0 && q[i + 1] > 0 && q[i] < this.mem.w0 && q[i + 1] < this.mem.h0; ok.push(o); if (o) nok++; }
+      if (nok >= 4) {
+        const conf = Math.min(Math.max((rho - 0.2) / 0.5, 0.1), 1), wt = conf * Math.max(20, 0.8 * nInl) / nok;
+        for (let i = 0; i < ok.length; i++) if (ok[i]) { src.push(q[2 * i], q[2 * i + 1]); dst.push(fp[2 * i], fp[2 * i + 1]); ww.push(wt); }
+      }
+    }
+    const R = Math.round(Math.min(Math.max(8 + 0.3 * this._speed(), 8), 24));
+    const e = this._edges(Hb, R);
+    let Hf = Hb, nEdge = 0;
+    if (src.length) {
+      if (e && e.w.length >= 6) { nEdge = e.w.length; Hf = G.irlsH(Hb, new Float64Array(src), new Float64Array(dst), new Float64Array(ww), e.src, e.dst, e.nrm, e.w.map(v => v * 0.6), 2.5, 2.0); }
+      else Hf = G.irlsH(Hb, new Float64Array(src), new Float64Array(dst), new Float64Array(ww), null, null, null, null, 2.5);
+    } else if (e && e.w.length >= 12) { nEdge = e.w.length; Hf = G.irlsH(Hb, new Float64Array(0), new Float64Array(0), new Float64Array(0), e.src, e.dst, e.nrm, e.w, 2.5, 2.0); }
+    info.nEdge = nEdge;
+    this.timing.fuse = performance.now() - t0;
+    t0 = performance.now();
+    if (this._speed() < 25 && this.frameIdx % p.meshEvery === 0) this._updateMesh(Hf, info);
+    this.timing.mesh = performance.now() - t0;
+    return [Hf, Hpred, info];
+  }
+  _updateMesh(H, info) {
+    const img = this.cur.l2, w = img.cols, h = img.rows, s = 0.25;
+    const HL = G.mul3(G.diag(s, s), H);
+    const { img: tmpl, val } = this.mem.render(HL, w, h, this._localScale(HL, w, h), this.mesh);
+    const k7 = cv.Mat.ones(5, 5, cv.CV_8U); cv.erode(val, val, k7); k7.delete();
+    if (cv.countNonZero(val) < 0.05 * w * h) { tmpl.delete(); val.delete(); this.mesh.decay(0.9); return; }
+    const sm = structureMask(tmpl, val, 2);
+    const la = lcn(tmpl, 2), lb = lcn(img, 2), a = new cv.Mat(), b = new cv.Mat();
+    la.convertTo(a, cv.CV_8U, 40, 128); lb.convertTo(b, cv.CV_8U, 40, 128);
+    const flow = new cv.Mat(); cv.calcOpticalFlowFarneback(a, b, flow, 0.5, 2, 13, 3, 5, 1.1, 0);
+    const st = localStd(tmpl, 2);
+    const F = flow.data32F, M = sm.data, S = st.data32F;
+    const xs = [], fl = [], wt = [];
+    for (let y = 3; y < h - 3; y += 3) for (let x = 3; x < w - 3; x += 3) { const i = y * w + x; if (!M[i]) continue; xs.push(x / s, y / s); fl.push(F[2 * i] / s, F[2 * i + 1] / s); wt.push(Math.min(Math.max(S[i] / 10, 0.2), 1.5)); }
+    [tmpl, val, sm, la, lb, a, b, flow, st].forEach(m => m.delete());
+    const n = wt.length; if (n < 30) { this.mesh.decay(0.95); return; }
+    const fx = fl.filter((_, i) => i % 2 === 0).sort((p, q) => p - q)[n >> 1], fy = fl.filter((_, i) => i % 2 === 1).sort((p, q) => p - q)[n >> 1];
+    for (let i = 0; i < n; i++) { const r = Math.hypot(fl[2 * i] - fx, fl[2 * i + 1] - fy); wt[i] /= 1 + (r / 8) ** 2; }
+    const pp = this.mesh.undeform(G.applyH(G.inv3(H), xs));
+    info.meshStep = this.mesh.fitIncrement(H, pp, new Float64Array(fl), new Float64Array(wt));
+    info.meshMag = this.mesh.magnitude();
+  }
+  _sharpness(H) {
+    const m = this._pageMask(H, 10);
+    if (cv.countNonZero(m) < 400) { m.delete(); return 0; }
+    const lap = new cv.Mat(); cv.Laplacian(this.cur.g, lap, cv.CV_32F, 3);
+    const mean = new cv.Mat(), sd = new cv.Mat(); cv.meanStdDev(lap, mean, sd, m);
+    const v = sd.data64F[0] ** 2; [m, lap, mean, sd].forEach(x => x.delete()); return v;
+  }
+  // ---------------- search (re-lock) ----------------
+  _search() {
+    const p = this.p, info = { check: 'none' };
+    if (this.mem.dirty > 0) { const t = performance.now(); this.mem.buildIndex(); info.indexMs = performance.now() - t; }
+    if (!this.mem.des || this.mem.des.rows < 20) return [null, info];
+    const qs = 800 / this.fullSize[0];
+    const g960 = new cv.Mat(); cv.resize(this.cur.full, g960, new cv.Size(800, Math.round(this.fullSize[1] * qs)), 0, 0, cv.INTER_AREA);
+    const eq = new cv.Mat(); this.clahe.apply(g960, eq);
+    const kv = new cv.KeyPointVector(), des = new cv.Mat(), none = new cv.Mat();
+    this.orbQ.detectAndCompute(eq, none, kv, des, false);
+    const k960 = 800 / p.trackW;
+    const cleanup = () => { [g960, eq, kv, des, none].forEach(m => m.delete()); };
+    if (des.rows < 15) { cleanup(); info.check = 'few-features'; return [null, info]; }
+    const mv = new cv.DMatchVectorVector(); this.bf.knnMatch(des, this.mem.des, mv, 2);
+    const src = [], dst = [];
+    for (let i = 0; i < mv.size(); i++) { const m = mv.get(i); if (m.size() === 2) { const a = m.get(0), b = m.get(1); if (a.distance < 0.8 * b.distance) { src.push(this.mem.kpPage[2 * a.trainIdx], this.mem.kpPage[2 * a.trainIdx + 1]); const pt = kv.get(a.queryIdx).pt; dst.push(pt.x / k960, pt.y / k960); } } }
+    mv.delete(); cleanup();
+    info.nMatch = src.length / 2;
+    if (src.length / 2 < p.relockMinInliers) { info.check = '1-matches'; return [null, info]; }
+    const S = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), D = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst), msk = new cv.Mat();
+    let Hm = null; try { Hm = cv.findHomography(S, D, cv.USAC_MAGSAC, 4.0, msk, 3000, 0.995); } catch (e) { }
+    let H = null; const sp = [];
+    if (Hm && Hm.rows === 3) { H = Float64Array.from(Hm.data64F); const md = msk.data; for (let i = 0; i < md.length; i++) if (md[i]) sp.push(src[2 * i], src[2 * i + 1]); }
+    if (Hm) Hm.delete(); S.delete(); D.delete(); msk.delete();
+    if (!H) { info.check = '1-model'; return [null, info]; }
+    info.nInl = sp.length / 2;
+    if (sp.length / 2 < p.relockMinInliers) { info.check = '1-inliers'; return [null, info]; }
+    let [ok, why] = G.plausible(H, this.mem.w0, this.mem.h0, ...this.size);
+    if (!ok) { info.check = '3-' + why; return [null, info]; }
+    let [H2, rho] = this._ecc(H); if (rho === null) H2 = H;
+    [ok, why] = G.plausible(H2, this.mem.w0, this.mem.h0, ...this.size);
+    if (!ok) { info.check = '3-' + why; return [null, info]; }
+    const vis = G.visiblePagePoly(H2, this.mem.w0, this.mem.h0, ...this.size);
+    const va = vis ? G.polyArea(vis) : 0;
+    const spm = cv.matFromArray(sp.length / 2, 1, cv.CV_32FC2, sp), hull = new cv.Mat(); cv.convexHull(spm, hull, false, true);
+    const ha = sp.length >= 6 ? cv.contourArea(hull) : 0; spm.delete(); hull.delete();
+    const spread = va > 1 ? ha / va : 0;
+    let x0 = 0, y0 = 0, x1 = 1, y1 = 1;
+    if (vis) { x0 = Infinity; y0 = Infinity; x1 = -Infinity; y1 = -Infinity; for (let i = 0; i < vis.length; i += 2) { x0 = Math.min(x0, vis[i]); x1 = Math.max(x1, vis[i]); y0 = Math.min(y0, vis[i + 1]); y1 = Math.max(y1, vis[i + 1]); } }
+    const cells = new Set(); for (let i = 0; i < sp.length; i += 2) cells.add(Math.min(2, Math.max(0, Math.floor((sp[i] - x0) / Math.max(x1 - x0, 1e-6) * 3))) + ',' + Math.min(2, Math.max(0, Math.floor((sp[i + 1] - y0) / Math.max(y1 - y0, 1e-6) * 3))));
+    info.spread = spread; info.cells = cells.size;
+    if (spread < p.relockSpread || cells.size < p.relockCells) { info.check = '2-spread'; return [null, info]; }
+    const n1 = this._validate(H2, 1), n2 = this._validate(H2, 2);
+    info.ncc = n1; info.ncc2 = n2;
+    if (n1 === null || n2 === null || Math.max(n1, n2) < p.nccRelock || Math.min(n1, n2) < 0.6 * p.nccRelock) { info.check = '4-compare'; return [null, info]; }
+    info.check = 'pass';
+    return [H2, info];
+  }
+  _hypotheses(n = 3) {
+    if (!this.poses.length) return [null, { check: 'no-poses' }];
+    const cand = [];
+    if (this.lostFrames < 20 && this.lastGoodH) cand.push(this.lastGoodH);
+    for (let i = 0; i < n; i++) { cand.push(this.poses[this.hypI % this.poses.length]); this.hypI++; }
+    let best = null;
+    for (const H0 of cand) {
+      const [H1, rho] = this._ecc(H0, [2, 1], [40, 20]);
+      if (rho === null) continue;
+      if (!G.plausible(H1, this.mem.w0, this.mem.h0, ...this.size)[0]) continue;
+      if (G.visibleFraction(H1, this.mem.w0, this.mem.h0, ...this.size)[0] < 0.15) continue;
+      const n1 = this._validate(H1, 1), n2 = this._validate(H1, 2);
+      if (n1 === null || n2 === null) continue;
+      const sc = Math.min(n1, n2);
+      if (!best || sc > best.sc) best = { sc, H1, n1, n2 };
+    }
+    if (!best) return [null, { check: 'hyp-none' }];
+    const info = { check: 'hyp', ncc: best.n1, ncc2: best.n2 };
+    if (best.n1 >= this.p.nccRelock + 0.05 && best.n2 >= this.p.nccRelock) { info.check = 'hyp-pass'; return [best.H1, info]; }
+    info.check = 'hyp-4-compare'; return [null, info];
+  }
+  _rememberPose(H) {
+    const c = G.applyH(H, this.mem.corners());
+    for (const Hp of this.poses) {
+      const cp = G.applyH(Hp, this.mem.corners()), d = [];
+      for (let i = 0; i < 4; i++) d.push(Math.hypot(c[2 * i] - cp[2 * i], c[2 * i + 1] - cp[2 * i + 1]));
+      d.sort((a, b) => a - b); if ((d[1] + d[2]) / 2 < 0.15 * this.size[0]) return;
+    }
+    this.poses.push(H); if (this.poses.length > 40) this.poses.splice(1, 1);
+  }
+  // ---------------- main step ----------------
+  step() {
+    this.frameIdx++;
+    const p = this.p;
+    const T0 = performance.now();
+    let res;
+    if (this.state === 'TRACKING' || this.state === 'COASTING' || this.state === 'CONFIRMING') {
+      const [Hf, Hpred, info] = this._trackStep();
+      const [ok, why] = G.plausible(Hf, this.mem.w0, this.mem.h0, ...this.size);
+      const [ff] = G.visibleFraction(Hf, this.mem.w0, this.mem.h0, ...this.size);
+      info.visFrame = ff;
+      let n1 = null, n2 = null;
+      let t0 = performance.now();
+      if (ok) {
+        n2 = this._validate(Hf, 2);
+        if (this.frameIdx % p.valL1Every === 0 || n2 === null || n2 < p.nccKeep + 0.2 || this.state !== 'TRACKING') n1 = this._validate(Hf, 1);
+      } else info.why = why;
+      this.timing.validate = performance.now() - t0;
+      info.ncc = n1; info.ncc2 = n2;
+      const lap = ok ? this._sharpness(Hf) : 0, speed = this._speed();
+      info.speed = speed;
+      const good = ok && ((n1 !== null && n1 >= p.nccKeep) || (n2 !== null && n2 >= p.nccKeep + 0.1));
+      if (ok && ff < p.outOfViewFrac) { this._toSearch('out-of-view'); res = this._result(null, info); }
+      else if (good) {
+        this.Hhist = [this.Hhist[1], Hf]; this.H = Hf; this.coast = 0;
+        if (this.state === 'CONFIRMING') { this.confirm++; if (this.confirm >= p.confirmFrames) { this.state = 'TRACKING'; info.relocked = true; } }
+        else if (this.state === 'COASTING') this.state = 'TRACKING';
+        this._maintainPoints(Hf, false);
+        t0 = performance.now();
+        this._maybeUpdate(Hf, n1, n2, lap, speed, info);
+        this.timing.update = performance.now() - t0;
+        if (this.state === 'TRACKING' && this.frameIdx % 5 === 0 && ((n1 !== null && n1 >= p.nccUpdate) || (n2 !== null && n2 >= p.nccUpdate + 0.05))) this._rememberPose(Hf);
+        this._setPrev();
+        res = this._result(this.H, info);
+      } else {
+        if (this.state === 'CONFIRMING') { this._toSearch('confirm-failed'); res = this._result(null, info); }
+        else {
+          this.coast++;
+          if (this.coast > p.coastMax) { this._toSearch('lost'); res = this._result(null, info); }
+          else {
+            this.state = 'COASTING';
+            const Hc = !ok ? Hpred : (n1 !== null && n1 > 0.15 ? Hf : Hpred);
+            if (!G.plausible(Hc, this.mem.w0, this.mem.h0, ...this.size)[0]) { this._toSearch('implausible'); res = this._result(null, info); }
+            else if (G.visibleFraction(Hc, this.mem.w0, this.mem.h0, ...this.size)[0] < 0.06) { this._toSearch('out-of-view'); res = this._result(null, info); }
+            else { this.Hhist = [this.Hhist[1], Hc]; this.H = Hc; this._maintainPoints(Hc, true); this._setPrev(); res = this._result(this.H, info); }
+          }
+        }
+      }
+    } else if (this.state === 'SEARCHING') {
+      this.lostFrames++;
+      let tq = performance.now();
+      let H = null, info = {};
+      if (this.lostFrames % 2 === 1 || !this.poses.length) [H, info] = this._search();
+      this.timing.search = performance.now() - tq; tq = performance.now();
+      if (!H && (this.lostFrames % 2 === 0 || this.lostFrames < 10)) { const [H2, info2] = this._hypotheses(2); info.hyp = info2.check; if (H2) { H = H2; Object.assign(info, info2); } }
+      this.timing.hyp = performance.now() - tq;
+      if (H) { this.mesh.reset(); this._enterTracking(H); this.state = 'CONFIRMING'; this.confirm = 1; this.coast = 0; res = this._result(H, info); }
+      else { this._setPrev(); res = this._result(null, info); }
+    } else res = this._result(null, {});
+    this.timing.total = performance.now() - T0;
+    return res;
+  }
+  _toSearch(reason) {
+    if (this.mesh) this.mesh.reset();
+    this.lostFrames = 0; this.lastGoodH = this.H || null; this.state = 'SEARCHING'; this.searchReason = reason;
+    this._setPrev();
+    this.ptsImg = new Float32Array(0); this.ptsPage = new Float32Array(0); this.good = new Uint8Array(0);
+  }
+  _maintainPoints(H, keepOnly) {
+    const N = this.ptsImg.length >> 1;
+    if (N) {
+      if (keepOnly) { this.ptsImg = Float32Array.from(G.applyH(H, this.mesh.deform(this.ptsPage))); }
+      else {
+        const pr = G.applyH(H, this.mesh.deform(this.ptsPage)), [w, h] = this.size, ni = [], np_ = [];
+        for (let i = 0; i < N; i++) {
+          const x = this.ptsImg[2 * i], y = this.ptsImg[2 * i + 1];
+          const r = Math.hypot(pr[2 * i] - x, pr[2 * i + 1] - y);
+          if (this.good[i] && r < 4 && x > 2 && y > 2 && x < w - 3 && y < h - 3) { ni.push(x, y); np_.push(this.ptsPage[2 * i], this.ptsPage[2 * i + 1]); }
+        }
+        this.ptsImg = new Float32Array(ni); this.ptsPage = new Float32Array(np_);
+        const gg = new Uint8Array(ni.length >> 1); gg.fill(1); this.good = gg;
+      }
+    }
+    if (!keepOnly && ((this.ptsImg.length >> 1) < this.p.minPoints || this.frameIdx % this.p.redetectEvery === 0)) this._redetect(this.cur.g, H);
+  }
+  _maybeUpdate(H, n1, n2, lap, speed, info) {
+    const p = this.p;
+    if (this.state !== 'TRACKING') return;
+    if (this.frameIdx - this.lastUpdate < 3) return;
+    const Hf = this.toFull(H);
+    const pc0 = G.applyH(G.inv3(Hf), [this.fullSize[0] / 2, this.fullSize[1] / 2]);
+    const px = Math.min(Math.max(pc0[0], 0), this.mem.w0 - 1), py = Math.min(Math.max(pc0[1], 0), this.mem.h0 - 1);
+    const scaleNow = Math.min(Math.sqrt(Math.max(G.jacobian(Hf, px, py).det, 0)), 1.6);
+    const qOld = this.mem.quality[Math.floor(py) * this.mem.w0 + Math.floor(px)];
+    const gain = scaleNow / Math.max(qOld, 1e-3); info.gain = gain;
+    const big = gain > 2.0;
+    if (this.frameIdx - this.lastUpdate < (big ? 3 : p.updateEvery)) return;
+    if (n1 === null) { n1 = this._validate(H, 1); info.ncc = n1; }
+    if (n1 === null) return;
+    const score = big ? Math.max(n1, n2 || 0) : n1;
+    if (score < (big ? 0.5 : p.nccUpdate)) return;
+    if (this.frameIdx - this.lastUpdate < (big ? 3 : p.updateEvery)) return;
+    const motion = 1 / (1 + (speed / 4) ** 2);
+    if (this.lapRef === null) this.lapRef = lap;
+    this.lapRef = Math.max(lap, 0.98 * this.lapRef);
+    const lapf = Math.sqrt(Math.min(Math.max(lap / Math.max(this.lapRef, 1e-6), 0), 1));
+    const sf = motion * (0.5 + 0.5 * lapf); info.sharp = sf;
+    if (sf < (big ? 0.25 : 0.45)) return;
+    let tu = performance.now();
+    // cheap check first: would this view improve memory anywhere meaningful?
+    if (!this.mem.update(this.cur.full, Hf, sf, { dryRun: true, mesh: this.mesh })) { this.timing.uDry = performance.now() - tu; return; }
+    let [H0, rho0] = this._ecc(H, [1], [8]);
+    const n0 = rho0 !== null ? this._validate(H0, 1) : null; info.ncc0 = n0;
+    if (rho0 === null || n0 === null || n0 < (big ? 0.3 : 0.5)) { if (!big) return; H0 = H; }
+    this.timing.uEcc = performance.now() - tu; tu = performance.now();
+    const pm = this.paperMask();
+    this.timing.uPaper = performance.now() - tu; tu = performance.now();
+    const frac = this.mem.update(this.cur.full, this.toFull(H0), sf, { paperMask: pm && pm.mask, maskScale: pm && pm.scale, mesh: this.mesh });
+    this.timing.uMem = performance.now() - tu;
+    if (pm) pm.mask.delete();
+    info.memUpdate = frac; this.lastUpdate = this.frameIdx;
+    // the feature index is only needed for re-locking: built when the page is lost
+  }
+  _result(H, info) {
+    return { state: this.state, H: H ? Array.from(H) : null, Hfull: H ? Array.from(this.toFull(H)) : null, info, frame: this.frameIdx,
+      mesh: this.mesh ? Array.from(this.mesh.d) : null, timing: Object.assign({}, this.timing) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// worker-main.js — runs OpenCV + tracker off the main thread.
+// Messages in:  init{cvUrl} | outline{bitmap,x,y} | start{quad,aspect} | frame{bitmap} | memory{w} | reset
+// Messages out: ready | outline{...} | result{...} | memory{...} | error{msg}
+// ---------------------------------------------------------------------------
+self.wlog = (m) => postMessage({ type: 'log', msg: String(m) });
+let T = null, canvas = null, ctx = null, outlineFrame = null, outlineInfo = null;
+
+async function loadCV(url) {
+  // try the given URL, then a second CDN
+  const urls = [url, 'https://unpkg.com/@techstark/opencv-js@5.0.0-release.1/dist/opencv.js'];
+  let lastErr = null;
+  for (const u of urls) { try { importScripts(u); lastErr = null; break; } catch (e) { lastErr = e; } }
+  if (lastErr) throw new Error('Could not load OpenCV (needs internet the first time): ' + lastErr);
+  let m = self.cv;
+  if (typeof m === 'function') m = await m();
+  else if (m && typeof m.then === 'function') m = await m;
+  if (!m.Mat) await new Promise(r => { m.onRuntimeInitialized = r; });
+  self.cv = m;
+}
+function bitmapToMat(bitmap) {
+  if (!canvas || canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+    canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+  }
+  ctx.drawImage(bitmap, 0, 0); bitmap.close();
+  const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return cv.matFromImageData(id);
+}
+function memoryPreview(w) {
+  const m = T.mem; if (!m) return null;
+  const h = Math.round(w * m.h0 / m.w0);
+  const small = new cv.Mat(); cv.resize(m.gray, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+  const g = small.data, out = new Uint8ClampedArray(w * h * 4), Q = m.quality, sx = m.w0 / w, sy = m.h0 / h;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, q = Q[Math.min(m.h0 - 1, Math.floor((y + 0.5) * sy)) * m.w0 + Math.min(m.w0 - 1, Math.floor((x + 0.5) * sx))];
+    const v = g[i];
+    if (q <= 0) { out[4 * i] = 60; out[4 * i + 1] = 20; out[4 * i + 2] = 70; }
+    else { // tint by detail: low = orange, high = neutral
+      const t = Math.min(q / 1.0, 1);
+      out[4 * i] = v; out[4 * i + 1] = Math.round(v * (0.75 + 0.25 * t)); out[4 * i + 2] = Math.round(v * (0.55 + 0.45 * t));
+    }
+    out[4 * i + 3] = 255;
+  }
+  small.delete();
+  return { w, h, data: out };
+}
+function memoryFull() {
+  const m = T.mem, out = new Uint8ClampedArray(m.w0 * m.h0 * 4), g = m.gray.data;
+  for (let i = 0; i < m.w0 * m.h0; i++) { out[4 * i] = out[4 * i + 1] = out[4 * i + 2] = g[i]; out[4 * i + 3] = 255; }
+  return { w: m.w0, h: m.h0, data: out };
+}
+
+self.onmessage = async (e) => {
+  const msg = e.data;
+  try {
+    if (msg.type === 'init') {
+      await loadCV(msg.cvUrl);
+      T = new Tracker(msg.params || {});
+      postMessage({ type: 'ready' });
+    } else if (msg.type === 'outline') {
+      if (outlineFrame) outlineFrame.delete();
+      outlineFrame = bitmapToMat(msg.bitmap);
+      const rgb = new cv.Mat(); cv.cvtColor(outlineFrame, rgb, cv.COLOR_RGBA2RGB);
+      const t0 = performance.now();
+      const r = findPage(rgb, msg.x, msg.y); rgb.delete();
+      if (!r) { postMessage({ type: 'outline', ok: false }); return; }
+      const asp = G.estimateAspect(r.quad, outlineFrame.cols, outlineFrame.rows);
+      const [aspS, name] = G.snapRatio(asp);
+      outlineInfo = r;
+      postMessage({ type: 'outline', ok: true, quad: Array.from(r.quad), partial: r.partial, aspect: aspS, paperName: name, ms: performance.now() - t0, w: outlineFrame.cols, h: outlineFrame.rows });
+    } else if (msg.type === 'start') {
+      if (!outlineFrame) throw new Error('no outline frame');
+      T.prep(outlineFrame);
+      const res = T.start(new Float64Array(msg.quad), msg.aspect, outlineInfo && outlineInfo.pageLab, outlineInfo && outlineInfo.pageTol);
+      res.coverage = T.mem.coverage();
+      postMessage(Object.assign({ type: 'result' }, res));
+    } else if (msg.type === 'frame') {
+      const rgba = bitmapToMat(msg.bitmap);
+      if (!T.mem) { rgba.delete(); postMessage({ type: 'result', state: 'IDLE' }); return; }
+      T.prep(rgba);
+      const res = T.step();
+      if (T.rgba === rgba) { /* tracker keeps a reference only for this frame */ }
+      res.coverage = (T.frameIdx % 15 === 0) ? T.mem.coverage() : undefined;
+      res.pts = T.state !== 'SEARCHING' ? Array.from(T.ptsImg) : [];
+      res.pyrMs = T.mem.lastPyrMs; res.box = T.mem.lastBox; res.k = T.k; res.w0 = T.mem.w0; res.h0 = T.mem.h0; res.gx = T.mesh.gx; res.gy = T.mesh.gy;
+      if (lastRgba) lastRgba.delete(); lastRgba = rgba;
+      postMessage(Object.assign({ type: 'result' }, res));
+    } else if (msg.type === 'memory') {
+      postMessage({ type: 'memory', preview: memoryPreview(msg.w || 220), full: msg.full ? memoryFull() : null });
+    } else if (msg.type === 'reset') {
+      if (T && T.mem) { T.mem.dispose(); T.mem = null; }
+      T.state = 'IDLE';
+      postMessage({ type: 'result', state: 'IDLE' });
+    }
+  } catch (err) {
+    let msg = String(err && err.stack || err);
+    if (typeof err === 'number' && self.cv && cv.exceptionFromPtr) { try { msg = 'OpenCV: ' + cv.exceptionFromPtr(err).msg; } catch (e2) { } }
+    postMessage({ type: 'error', msg });
+  }
+};
+let lastRgba = null;
+</script>
+<script>// ---------------------------------------------------------------------------
+// main.js — camera, screen, click/corners/start flow, guidance, coverage, recorder
+// ---------------------------------------------------------------------------
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const CV_URL = qs.get('cv') || 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@5.0.0-release.1/dist/opencv.js';
+  const $ = (id) => document.getElementById(id);
+  const view = $('view'), vctx = view.getContext('2d');
+  const video = $('video');
+  const msgEl = $('msg'), badge = $('badge'), dbg = $('debug'), covCanvas = $('coverage'), cctx = covCanvas.getContext('2d');
+  let worker = null, busy = false, mode = 'loading';   // loading | idle | outline | tracking
+  let lastRes = null, outline = null, drag = -1, frameW = 0, frameH = 0, fpsT = [], foundUntil = 0, searchSince = 0;
+  let source = null;  // {kind:'camera'} or harness
+  const harness = qs.get('harness');
+  window.__results = [];
+
+  function setMsg(t) { msgEl.textContent = t; }
+  function setBadge(state) {
+    const map = { TRACKING: ['Tracking', 'ok'], COASTING: ['Holding', 'warn'], CONFIRMING: ['Checking…', 'warn'], SEARCHING: ['Searching', 'bad'], IDLE: ['Ready', 'idle'] };
+    let [t, c] = map[state] || ['', 'idle'];
+    if (state === 'SEARCHING' && lastRes && lastRes.info && lastRes.info.reasonOut) t = 'Out of view';
+    if (performance.now() < foundUntil) { t = 'Found it'; c = 'ok'; }
+    badge.textContent = t; badge.className = 'badge ' + c;
+  }
+
+  // ---------------- worker ----------------
+  function startWorker() {
+    const src = document.getElementById('worker-src').textContent;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    worker = new Worker(url);
+    worker.onmessage = onWorker;
+    worker.onerror = (ev) => { console.error('worker crashed: ' + ev.message); onWorker({ data: { type: 'error', msg: 'worker crashed: ' + ev.message } }); };
+    worker.postMessage({ type: 'init', cvUrl: new URL(CV_URL, location.href).href });
+    setMsg('Loading the scanner (about 10 MB, first time only)…');
+  }
+  function onWorker(e) {
+    const m = e.data;
+    if (m.type === 'log') { console.log('[w] ' + m.msg); return; }
+    if (m.type === 'dump') { window.__dump = m; return; }
+    if (m.type === 'ready') { mode = 'idle'; setBadge('IDLE'); setMsg('Hold the page upright with the whole page in view, then click it.'); if (harness) harnessRun(); }
+    else if (m.type === 'error') {
+      console.error(m.msg); dbg.textContent = 'Error: ' + m.msg; busy = false;
+      if (window.__resultResolve) { const r = window.__resultResolve; window.__resultResolve = null; r({ state: 'ERROR', info: { error: m.msg }, timing: {} }); }
+    }
+    else if (m.type === 'outline') {
+      busy = false;
+      if (!m.ok) { setMsg("Couldn't find a page there. Click in the middle of the page."); mode = 'idle'; return; }
+      outline = { quad: m.quad, aspect: m.aspect, partial: m.partial, name: m.paperName };
+      mode = 'outline'; $('startBtn').hidden = false; $('cancelBtn').hidden = false;
+      setMsg(m.partial ? 'Part of the page seems cut off. Show the whole page and click again, or drag the corners, then press Start.'
+        : 'Is the outline right? Drag the corners if not, then press Start.');
+      if (window.__outlineResolve) window.__outlineResolve(m);
+    }
+    else if (m.type === 'result') {
+      busy = false;
+      const prev = lastRes;
+      lastRes = m;
+      if (m.state) setBadge(m.state);
+      if (m.state && m.state !== 'IDLE') {
+        if (m.info && m.info.relocked) foundUntil = performance.now() + 1500;
+        if (m.state === 'SEARCHING') { if (!prev || prev.state !== 'SEARCHING') searchSince = performance.now(); }
+        if (m.coverage !== undefined) $('covText').textContent = 'Captured: ' + Math.round(m.coverage * 100) + '%';
+        guidance(m);
+      }
+      fpsT.push(performance.now()); if (fpsT.length > 30) fpsT.shift();
+      if (qs.get('debug') || $('dbgToggle').checked) showDebug(m);
+      if (window.__resultResolve) { const r = window.__resultResolve; window.__resultResolve = null; r(m); }
+    }
+    else if (m.type === 'memory') {
+      if (m.preview) drawCoverage(m.preview);
+      if (m.full) downloadImage(m.full, 'page-preview.png');
+    }
+  }
+  let lastResT = 0, speedPS = 0;
+  function guidance(m) {
+    const i = m.info || {};
+    const now = performance.now(), dt = Math.max((now - lastResT) / 1000, 1 / 30); lastResT = now;
+    if (i.speed !== undefined) speedPS = 0.7 * speedPS + 0.3 * (i.speed / dt);   // tracking px per second
+    if (m.state === 'TRACKING') {
+      if (speedPS > 450) setMsg('Too fast. Slow down a little.');
+      else setMsg('Move slowly. Bring the page closer to capture detail. Purple on the map = not captured yet.');
+    } else if (m.state === 'COASTING') setMsg('Hold on…');
+    else if (m.state === 'CONFIRMING') setMsg('Checking that this is your page…');
+    else if (m.state === 'SEARCHING') {
+      if (performance.now() - searchSince > 3000) setMsg("Can't recognize the page yet. Show a part with writing or drawing, or move it back a little.");
+      else setMsg('Bring the page back with the same side facing the camera.');
+    }
+  }
+  function showDebug(m) {
+    const t = m.timing || {}, i = m.info || {};
+    const fps = fpsT.length > 1 ? (1000 * (fpsT.length - 1) / (fpsT[fpsT.length - 1] - fpsT[0])).toFixed(1) : '-';
+    const f = (v) => v === undefined || v === null ? '-' : (typeof v === 'number' ? v.toFixed(2) : v);
+    dbg.textContent = `${m.state}  ${fps} fps  total ${f(t.total)} ms (klt ${f(t.klt)}, ecc ${f(t.ecc)}, fuse ${f(t.fuse)}, mesh ${f(t.mesh)}, validate ${f(t.validate)}, update ${f(t.update)})\n` +
+      `ncc ${f(i.ncc)}/${f(i.ncc2)} ecc ${f(i.eccRho)} pts ${f(i.nPts)} inl ${f(i.nInl)} edges ${f(i.nEdge)} speed ${f(i.speed)} check ${i.check || ''}`;
+  }
+
+  // ---------------- drawing ----------------
+  function fitRect() {
+    const W = view.width, H = view.height, s = Math.min(W / frameW, H / frameH);
+    return { s, ox: (W - frameW * s) / 2, oy: (H - frameH * s) / 2 };
+  }
+  function toScreen(x, y) { const r = fitRect(); return [r.ox + x * r.s, r.oy + y * r.s]; }
+  function toFrame(x, y) { const r = fitRect(); return [(x - r.ox) / r.s, (y - r.oy) / r.s]; }
+  function applyH(H, x, y) { const w = H[6] * x + H[7] * y + H[8]; return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w]; }
+  function meshDisp(m, x, y) {
+    if (!m.mesh) return [0, 0];
+    const gx = m.gx, gy = m.gy;
+    let u = Math.min(Math.max(x / m.w0 * (gx - 1), 0), gx - 1 - 1e-9), v = Math.min(Math.max(y / m.h0 * (gy - 1), 0), gy - 1 - 1e-9);
+    const i = Math.floor(u), j = Math.floor(v), fu = u - i, fv = v - j, d = m.mesh;
+    const idx = [j * gx + i, j * gx + i + 1, (j + 1) * gx + i, (j + 1) * gx + i + 1], w = [(1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv];
+    let dx = 0, dy = 0; for (let c = 0; c < 4; c++) { dx += d[2 * idx[c]] * w[c]; dy += d[2 * idx[c] + 1] * w[c]; }
+    return [dx, dy];
+  }
+  function drawFrame(src) {
+    const r = fitRect();
+    vctx.fillStyle = '#111'; vctx.fillRect(0, 0, view.width, view.height);
+    vctx.drawImage(src, r.ox, r.oy, frameW * r.s, frameH * r.s);
+    if (mode === 'outline' && outline) drawOutline();
+    if (mode === 'tracking' && lastRes && lastRes.Hfull) drawTracking(lastRes);
+  }
+  function drawOutline() {
+    const q = outline.quad;
+    vctx.lineWidth = 3; vctx.strokeStyle = '#ffd400'; vctx.beginPath();
+    for (let i = 0; i < 4; i++) { const [x, y] = toScreen(q[2 * i], q[2 * i + 1]); i ? vctx.lineTo(x, y) : vctx.moveTo(x, y); }
+    vctx.closePath(); vctx.stroke();
+    for (let i = 0; i < 4; i++) { const [x, y] = toScreen(q[2 * i], q[2 * i + 1]); vctx.fillStyle = drag === i ? '#fff' : '#ffd400'; vctx.beginPath(); vctx.arc(x, y, 11, 0, 7); vctx.fill(); }
+    const [tx, ty] = toScreen((q[0] + q[2]) / 2, (q[1] + q[3]) / 2); vctx.fillStyle = '#ffd400'; vctx.font = '14px system-ui'; vctx.fillText('top', tx - 12, ty - 10);
+  }
+  function drawTracking(m) {
+    const H = m.Hfull, col = m.state === 'TRACKING' ? '#3ddc5a' : (m.state === 'SEARCHING' ? '#e04848' : '#ffc400');
+    const proj = (x, y) => { const [dx, dy] = meshDisp(m, x, y); const p = applyH(H, x + dx, y + dy); return toScreen(p[0], p[1]); };
+    vctx.strokeStyle = col;
+    const line = (pts, w) => { vctx.lineWidth = w; vctx.beginPath(); pts.forEach(([x, y], i) => i ? vctx.lineTo(x, y) : vctx.moveTo(x, y)); vctx.stroke(); };
+    for (let k = 0; k <= 4; k++) { const pts = []; for (let t = 0; t <= 24; t++) pts.push(proj(k / 4 * m.w0, t / 24 * m.h0)); line(pts, k % 4 ? 1 : 3); }
+    for (let k = 0; k <= 5; k++) { const pts = []; for (let t = 0; t <= 24; t++) pts.push(proj(t / 24 * m.w0, k / 5 * m.h0)); line(pts, k % 5 ? 1 : 3); }
+    vctx.strokeStyle = '#ff40ff'; const top = []; for (let t = 0; t <= 24; t++) top.push(proj(t / 24 * m.w0, 0)); line(top, 4);
+    if ($('dbgToggle').checked && m.pts) { vctx.fillStyle = '#00e5ff'; for (let i = 0; i < m.pts.length; i += 2) { const [x, y] = toScreen(m.pts[i] / m.k, m.pts[i + 1] / m.k); vctx.fillRect(x - 1.5, y - 1.5, 3, 3); } }
+  }
+  function drawCoverage(p) {
+    covCanvas.width = p.w; covCanvas.height = p.h;
+    cctx.putImageData(new ImageData(p.data, p.w, p.h), 0, 0);
+  }
+  function downloadImage(img, name) {
+    const c = document.createElement('canvas'); c.width = img.w; c.height = img.h;
+    c.getContext('2d').putImageData(new ImageData(img.data, img.w, img.h), 0, 0);
+    c.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = name; a.click(); }, 'image/png');
+  }
+
+  // ---------------- camera loop ----------------
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      video.srcObject = stream; await video.play();
+      source = { kind: 'camera', stream };
+      frameW = video.videoWidth; frameH = video.videoHeight;
+      $('camInfo').textContent = `Camera: ${frameW} × ${frameH}`;
+      requestAnimationFrame(loop);
+    } catch (err) {
+      setMsg('Camera not available: ' + err.message + '. Allow camera access, or open the scanner as a file in Chrome.');
+    }
+  }
+  async function loop() {
+    if (source && source.kind === 'camera' && video.readyState >= 2) {
+      frameW = video.videoWidth; frameH = video.videoHeight;
+      drawFrame(video);
+      if (mode === 'tracking' && !busy) {
+        busy = true;
+        const bm = await createImageBitmap(video);
+        worker.postMessage({ type: 'frame', bitmap: bm }, [bm]);
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+  setInterval(() => { if (mode === 'tracking' && worker) worker.postMessage({ type: 'memory', w: 220 }); }, 1000);
+
+  // ---------------- interaction ----------------
+  function resize() { view.width = view.clientWidth * devicePixelRatio; view.height = view.clientHeight * devicePixelRatio; }
+  window.addEventListener('resize', resize); resize();
+  view.addEventListener('pointerdown', async (ev) => {
+    const r = view.getBoundingClientRect(), sx = (ev.clientX - r.left) * devicePixelRatio, sy = (ev.clientY - r.top) * devicePixelRatio;
+    if (mode === 'outline') {
+      const q = outline.quad; let best = -1, bd = 30 * devicePixelRatio;
+      for (let i = 0; i < 4; i++) { const [x, y] = toScreen(q[2 * i], q[2 * i + 1]); const d = Math.hypot(x - sx, y - sy); if (d < bd) { bd = d; best = i; } }
+      drag = best; if (drag >= 0) view.setPointerCapture(ev.pointerId);
+      return;
+    }
+    if (mode !== 'idle' || busy || !worker) return;
+    const [fx, fy] = toFrame(sx, sy);
+    if (fx < 0 || fy < 0 || fx > frameW || fy > frameH) return;
+    busy = true; setMsg('Finding the page…');
+    const bm = await createImageBitmap(video);
+    worker.postMessage({ type: 'outline', bitmap: bm, x: fx, y: fy }, [bm]);
+  });
+  window.__clickFrame = async (fx, fy) => {   // test hook: same as clicking the page at frame coords
+    if (mode !== 'idle' || busy || !worker) return false;
+    busy = true; const bm = await createImageBitmap(video);
+    worker.postMessage({ type: 'outline', bitmap: bm, x: fx, y: fy }, [bm]); return true;
+  };
+  view.addEventListener('pointermove', (ev) => {
+    if (mode !== 'outline' || drag < 0) return;
+    const r = view.getBoundingClientRect(); const [fx, fy] = toFrame((ev.clientX - r.left) * devicePixelRatio, (ev.clientY - r.top) * devicePixelRatio);
+    outline.quad[2 * drag] = fx; outline.quad[2 * drag + 1] = fy;
+  });
+  view.addEventListener('pointerup', () => { drag = -1; });
+  $('startBtn').onclick = () => {
+    if (mode !== 'outline') return;
+    mode = 'tracking'; busy = true; $('startBtn').hidden = true; $('cancelBtn').hidden = true;
+    setMsg('Locked. Move the page slowly; bring it closer to capture detail.');
+    worker.postMessage({ type: 'start', quad: outline.quad, aspect: outline.aspect });
+  };
+  $('cancelBtn').onclick = () => { mode = 'idle'; outline = null; $('startBtn').hidden = true; $('cancelBtn').hidden = true; setMsg('Hold the page upright with the whole page in view, then click it.'); };
+  $('newBtn').onclick = () => { mode = 'idle'; outline = null; lastRes = null; worker.postMessage({ type: 'reset' }); $('startBtn').hidden = true; $('cancelBtn').hidden = true; cctx.clearRect(0, 0, covCanvas.width, covCanvas.height); $('covText').textContent = ''; setMsg('Hold the page upright with the whole page in view, then click it.'); };
+  $('doneBtn').onclick = () => { if (mode === 'tracking') { worker.postMessage({ type: 'memory', w: 220, full: true }); setMsg('Saved a preview of the page memory. (The full-resolution stitched scan comes in a later version.)'); } };
+  let rec = null, chunks = [];
+  $('recBtn').onclick = () => {
+    if (!source || source.kind !== 'camera') return;
+    if (!rec) {
+      chunks = []; rec = new MediaRecorder(source.stream, { mimeType: 'video/webm;codecs=vp9', videoBitsPerSecond: 12e6 });
+      rec.ondataavailable = (e) => chunks.push(e.data);
+      rec.onstop = () => { const b = new Blob(chunks, { type: 'video/webm' }); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'scanner-session.webm'; a.click(); };
+      rec.start(1000); $('recBtn').textContent = 'Stop recording'; $('recBtn').classList.add('rec');
+    } else { rec.stop(); rec = null; $('recBtn').textContent = 'Record session'; $('recBtn').classList.remove('rec'); }
+  };
+
+  // ---------------- harness (testing: frames from files, one at a time) ----------------
+  async function harnessRun() {
+    const list = await (await fetch(harness + (qs.get('list') || 'frames.json'))).json();
+    const [cx, cy] = (qs.get('click') || '0,0').split(',').map(Number);
+    const first = await createImageBitmap(await (await fetch(harness + list[0])).blob());
+    frameW = first.width; frameH = first.height;
+    const outlineP = new Promise(r => window.__outlineResolve = r);
+    worker.postMessage({ type: 'outline', bitmap: first, x: cx, y: cy }, [first]);
+    const o = await outlineP;
+    window.__outline = o;
+    const res0P = new Promise(r => window.__resultResolve = r);
+    mode = 'tracking';
+    worker.postMessage({ type: 'start', quad: o.quad, aspect: o.aspect });
+    window.__results.push(await res0P);
+    for (let i = 1; i < list.length; i++) {
+      const bm = await createImageBitmap(await (await fetch(harness + list[i])).blob());
+      const show = await createImageBitmap(bm);
+      const p = new Promise(r => window.__resultResolve = r);
+      worker.postMessage({ type: 'frame', bitmap: bm }, [bm]);
+      const res = await p; window.__results.push({ state: res.state, Hfull: res.Hfull, info: res.info, timing: res.timing, pyrMs: res.pyrMs, box: res.box });
+      drawFrame(show); show.close();
+    }
+    window.__done = true;
+  }
+
+  startWorker();
+  if (!harness) startCamera();
+})();
+</script>
+</body>
+</html>
