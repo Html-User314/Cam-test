@@ -647,8 +647,11 @@ class PageMemory {
   }
   get quality() { return this.qMat.data32F; }   // fresh view every time (heap can move)
   dispose() {
-    this.qMat.delete(); this.gray.delete(); this.levels.forEach(m => m.delete()); this.validLevels.forEach(m => m.delete());
-    if (this.des) this.des.delete(); this.clahe.delete(); this.orb.delete();
+    // levels[0] IS this.gray, so free each object once, and never let one failure stop the rest
+    const seen = new Set();
+    const free = (o) => { if (!o || seen.has(o)) return; seen.add(o); try { if (!o.isDeleted || !o.isDeleted()) o.delete(); } catch (e) { } };
+    [this.qMat, this.gray, ...this.levels, ...this.validLevels, this.des, this.clahe, this.orb].forEach(free);
+    this.levels = []; this.validLevels = []; this.des = null; this.disposed = true;
   }
   corners() { return G.pageCorners(this.w0, this.h0); }
   rebuildPyramid() {
@@ -1121,7 +1124,7 @@ class Tracker {
   // ---------------- start ----------------
   start(quadFull, aspect, pageLab, pageTol) {
     this.pageLab = pageLab || null; this.pageTol = pageTol || 6;
-    if (this.mem) this.mem.dispose();
+    if (this.mem) { const old = this.mem; this.mem = null; old.dispose(); }
     this.mem = new PageMemory(aspect);
     this.mesh = new Mesh(this.mem.w0, this.mem.h0);
     const Hf = G.quadToQuad(this.mem.corners(), quadFull);
@@ -1605,7 +1608,7 @@ function bitmapToMat(bitmap) {
   return cv.matFromImageData(id);
 }
 function memoryPreview(w) {
-  const m = T.mem; if (!m) return null;
+  const m = T && T.mem; if (!m || m.disposed || m.gray.isDeleted()) return null;
   const h = Math.round(w * m.h0 / m.w0);
   const small = new cv.Mat(); cv.resize(m.gray, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
   const g = small.data, out = new Uint8ClampedArray(w * h * 4), Q = m.quality, sx = m.w0 / w, sy = m.h0 / h;
@@ -1623,6 +1626,7 @@ function memoryPreview(w) {
   return { w, h, data: out };
 }
 function memoryFull() {
+  if (!T || !T.mem || T.mem.disposed || T.mem.gray.isDeleted()) return null;
   const m = T.mem, out = new Uint8ClampedArray(m.w0 * m.h0 * 4), g = m.gray.data;
   for (let i = 0; i < m.w0 * m.h0; i++) { out[4 * i] = out[4 * i + 1] = out[4 * i + 2] = g[i]; out[4 * i + 3] = 255; }
   return { w: m.w0, h: m.h0, data: out };
@@ -1666,8 +1670,8 @@ self.onmessage = async (e) => {
     } else if (msg.type === 'memory') {
       postMessage({ type: 'memory', preview: memoryPreview(msg.w || 220), full: msg.full ? memoryFull() : null });
     } else if (msg.type === 'reset') {
-      if (T && T.mem) { T.mem.dispose(); T.mem = null; }
-      T.state = 'IDLE';
+      if (T && T.mem) { const old = T.mem; T.mem = null; old.dispose(); }
+      if (T) T.state = 'IDLE';
       postMessage({ type: 'result', state: 'IDLE' });
     }
   } catch (err) {
@@ -1828,6 +1832,14 @@ let lastRgba = null;
 
   // ---------------- camera loop ----------------
   async function startCamera() {
+    // diagnose why the camera may be unavailable before asking for it
+    const where = `Page address starts with "${location.protocol}//", secure: ${window.isSecureContext ? 'yes' : 'no'}.`;
+    $('camInfo').textContent = where;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setMsg('Chrome is hiding the camera from this page because it is not opened from a secure address. ' + where +
+        ' Open it from http://localhost (Terminal) or an https:// address instead.');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
       video.srcObject = stream; await video.play();
@@ -1836,7 +1848,8 @@ let lastRgba = null;
       $('camInfo').textContent = `Camera: ${frameW} × ${frameH}`;
       requestAnimationFrame(loop);
     } catch (err) {
-      setMsg('Camera not available: ' + err.message + '. Allow camera access, or open the scanner as a file in Chrome.');
+      setMsg('Camera not available (' + err.name + ': ' + err.message + '). ' + where +
+        (err.name === 'NotAllowedError' ? ' Camera permission was refused: check Chrome\'s camera setting for this page and the system camera switch.' : ''));
     }
   }
   async function loop() {
