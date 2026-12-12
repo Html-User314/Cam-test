@@ -28,16 +28,41 @@
   label { color:var(--muted); font-size:13px; }
   .help { color:var(--muted); font-size:13px; }
   .help li { margin-bottom:4px; }
+  #building { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(15,17,21,.72); }
+  .bcard { background:var(--panel); border:1px solid #2c3240; border-radius:12px; padding:18px 22px; width:min(460px, 90%); }
+  .bar { height:8px; background:#2a2f3a; border-radius:99px; margin-top:12px; overflow:hidden; } #buildBar { height:100%; width:0; background:#2f6fed; transition:width .2s; }
+  #result { position:absolute; inset:0; display:flex; flex-direction:column; background:var(--bg); }
+  #scanWrap { flex:1; overflow:auto; display:flex; align-items:flex-start; justify-content:center; padding:10px; min-height:0; }
+  #scanCanvas { max-width:100%; max-height:100%; background:#fff; box-shadow:0 2px 14px rgba(0,0,0,.5); cursor:zoom-in; }
+  #scanCanvas.zoom { max-width:none; max-height:none; cursor:zoom-out; }
+  #resultBar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:10px 14px; background:var(--panel); border-top:1px solid #262a33; }
+  #resultBar select { background:#2b3140; color:var(--text); border:1px solid #3a4152; border-radius:8px; padding:7px; }
+  #scanInfo { color:var(--muted); font-size:13px; }
 </style>
 </head>
 <body>
 <div id="app">
   <header><h1>Document scanner</h1><span id="badge" class="badge idle">Loading</span><span id="msg"></span></header>
-  <div id="stage"><canvas id="view"></canvas><video id="video" playsinline muted hidden></video></div>
+  <div id="stage"><canvas id="view"></canvas><video id="video" playsinline muted hidden></video>
+    <div id="building" hidden><div class="bcard"><div id="buildText">Making the scan…</div><div class="bar"><div id="buildBar"></div></div></div></div>
+    <div id="result" hidden>
+      <div id="scanWrap"><canvas id="scanCanvas"></canvas></div>
+      <div id="resultBar">
+        <label>Clean up background <input type="range" id="cleanR" min="0" max="100" value="35"></label>
+        <label><input type="checkbox" id="trimC" checked> Remove hands and background at the edges</label>
+        <select id="paperSel"><option value="white">White paper</option><option value="seen">Paper colour as seen</option></select>
+        <select id="scanMode"><option value="colour">Colour</option><option value="grey">Greyscale</option><option value="bw">Black and white</option></select>
+        <button id="saveBtn" class="primary">Save PNG</button>
+        <button id="keepBtn">Keep scanning</button>
+        <span id="scanInfo"></span>
+      </div>
+    </div>
+  </div>
   <aside>
     <h2>Page captured</h2>
     <canvas id="coverage" width="220" height="285"></canvas>
     <div id="covText"></div>
+    <div id="viewsText" class="help"></div>
     <div id="camInfo"></div>
     <h2>How to scan</h2>
     <ol class="help">
@@ -54,7 +79,7 @@
     <button id="startBtn" class="primary" hidden>Start</button>
     <button id="cancelBtn" hidden>Cancel</button>
     <button id="newBtn">New document</button>
-    <button id="doneBtn">Done (save preview)</button>
+    <button id="doneBtn" class="primary" hidden>Make scan</button>
     <button id="recBtn">Record session</button>
   </footer>
 </div>
@@ -1587,12 +1612,468 @@ class Tracker {
 }
 
 // ---------------------------------------------------------------------------
+// scan.js — milestone 4/5: keep the best views while scanning, then build the
+// final colour scan from them (flat-field, fine alignment, drizzle, finishing).
+// Page coordinates are page-memory L0 pixels (width w0). A view maps a page point
+// p to its frame as  frame = Hfull(p + d(p))  (d = bend grid, see mesh.js).
+// ---------------------------------------------------------------------------
+const VS = { tx: 8, ty: 10, topK: 3, maxViews: 36, every: 2, jpegQ: 0.93, minGain: 1.12 };
+
+class ViewStore {
+  constructor(w0, h0, gx, gy) {
+    this.w0 = w0; this.h0 = h0; this.gx = gx; this.gy = gy;
+    this.views = []; this.nextId = 0; this.lastFrame = -99;
+    this.lists = Array.from({ length: VS.tx * VS.ty }, () => []);   // per tile: [{id, q}] best first
+    this.tileC = [];
+    for (let j = 0; j < VS.ty; j++) for (let i = 0; i < VS.tx; i++) this.tileC.push((i + 0.5) * w0 / VS.tx, (j + 0.5) * h0 / VS.ty);
+  }
+  // Score one frame per tile: frame pixels per page pixel, reduced by motion blur and weak alignment.
+  score(Hfull, mesh, fw, fh, speedFull, ncc) {
+    const M = new Mesh(this.w0, this.h0, this.gx, this.gy); M.d.set(mesh);
+    const blur = 0.5 * speedFull, blurF = 1 / Math.sqrt(1 + 0.25 * blur * blur);
+    const nccF = Math.min(1, Math.max(0, (ncc - 0.35) / 0.35));
+    const mx = 0.04 * fw, my = 0.04 * fh, q = new Float32Array(VS.tx * VS.ty);
+    for (let t = 0; t < q.length; t++) {
+      const cx = this.tileC[2 * t], cy = this.tileC[2 * t + 1], [dx, dy] = M.disp(cx, cy);
+      const f = G.applyH(Hfull, [cx + dx, cy + dy]);
+      if (!(f[0] > mx && f[0] < fw - mx && f[1] > my && f[1] < fh - my)) continue;
+      const r = Math.sqrt(Math.max(G.jacobian(Hfull, cx + dx, cy + dy).det, 0));
+      q[t] = r * blurF * nccF;
+    }
+    return { q, blurF };
+  }
+  consider(frameIdx, Hfull, mesh, fw, fh, speedFull, ncc, canvas, force) {
+    if (!force && frameIdx - this.lastFrame < VS.every) return false;
+    const { q, blurF } = this.score(Hfull, mesh, fw, fh, speedFull, ncc);
+    let gains = 0;
+    for (let t = 0; t < q.length; t++) {
+      if (q[t] <= 0) continue;
+      const L = this.lists[t];
+      if (L.length < VS.topK || q[t] > L[VS.topK - 1].q * VS.minGain) gains++;
+    }
+    if (!gains && !force) return false;
+    this.lastFrame = frameIdx;
+    const v = { id: this.nextId++, frame: frameIdx, Hfull: Float64Array.from(Hfull), mesh: Float64Array.from(mesh), fw, fh, blurF, q, blob: null, dead: false };
+    v.ready = canvas.convertToBlob({ type: 'image/jpeg', quality: VS.jpegQ }).then(b => { if (!v.dead) v.blob = b; }).catch(() => { v.dead = true; });
+    this.views.push(v);
+    for (let t = 0; t < q.length; t++) {
+      if (q[t] <= 0) continue;
+      const L = this.lists[t]; L.push({ id: v.id, q: q[t] }); L.sort((a, b) => b.q - a.q); if (L.length > VS.topK) L.length = VS.topK;
+    }
+    this._evict();
+    return true;
+  }
+  _evict() {
+    const used = new Set(); this.lists.forEach(L => L.forEach(e => used.add(e.id)));
+    for (const v of this.views) if (!used.has(v.id)) v.dead = true;
+    while (this.views.filter(v => !v.dead).length > VS.maxViews) {
+      // drop the view that is least often the best for its tiles
+      let worst = null, wv = Infinity;
+      for (const v of this.views) {
+        if (v.dead) continue;
+        let val = 0; this.lists.forEach(L => { const k = L.findIndex(e => e.id === v.id); if (k >= 0) val += (k === 0 ? 1 : 0.3) * L[k].q / L[0].q; });
+        if (val < wv) { wv = val; worst = v; }
+      }
+      worst.dead = true; this.lists.forEach(L => { const k = L.findIndex(e => e.id === worst.id); if (k >= 0) L.splice(k, 1); });
+    }
+    this.views = this.views.filter(v => !v.dead);
+  }
+  count() { return this.views.length; }
+  bestRes() {   // per tile best quality (frame px per page px)
+    return this.lists.map(L => L.length ? L[0].q : 0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scan builder
+// ---------------------------------------------------------------------------
+const SB = { maxW: 2400, minW: 1200, upFactor: 1.4, cell: 8, pixfrac: 0.6, featherFrac: 0.04, sharpPow: 3, flowScale: 0.5 };
+
+async function decodeView(v) {
+  const bm = await createImageBitmap(v.blob);
+  const c = new OffscreenCanvas(bm.width, bm.height), x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(bm, 0, 0); bm.close();
+  return x.getImageData(0, 0, c.width, c.height);
+}
+
+// frame coordinates of output-pixel grid points: page p = (x+0.5)/S - 0.5 (+ optional flow in output px)
+function viewMapper(v, w0, h0, gx, gy) {
+  const M = new Mesh(w0, h0, gx, gy); M.d.set(v.mesh); const H = v.Hfull;
+  return (px, py) => {
+    const [dx, dy] = M.disp(px, py), X = px + dx, Y = py + dy;
+    const z = H[6] * X + H[7] * Y + H[8];
+    return [(H[0] * X + H[1] * Y + H[2]) / z, (H[3] * X + H[4] * Y + H[5]) / z];
+  };
+}
+
+// dense maps (W x H) for remap, from a function of output pixel coords evaluated on a coarse grid
+function denseMaps(fn, W, H, step) {
+  const nx = Math.ceil((W - 1) / step) + 1, ny = Math.ceil((H - 1) / step) + 1;
+  const gxv = new Float32Array(nx * ny), gyv = new Float32Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const f = fn(i * step, j * step); gxv[j * nx + i] = f[0]; gyv[j * nx + i] = f[1]; }
+  const mx = new Float32Array(W * H), my = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const v = y / step, j0 = Math.min(Math.floor(v), ny - 2), fv = v - j0;
+    for (let x = 0; x < W; x++) {
+      const u = x / step, i0 = Math.min(Math.floor(u), nx - 2), fu = u - i0;
+      const a = j0 * nx + i0, b = a + 1, c = a + nx, d = c + 1;
+      const w00 = (1 - fu) * (1 - fv), w01 = fu * (1 - fv), w10 = (1 - fu) * fv, w11 = fu * fv;
+      mx[y * W + x] = gxv[a] * w00 + gxv[b] * w01 + gxv[c] * w10 + gxv[d] * w11;
+      my[y * W + x] = gyv[a] * w00 + gyv[b] * w01 + gyv[c] * w10 + gyv[d] * w11;
+    }
+  }
+  return [mx, my, gxv, gyv, nx, ny];
+}
+
+function lerpGrid(G2, nx, ny, u, v) {   // bilinear lookup in a coarse grid (u, v in grid units)
+  u = Math.min(Math.max(u, 0), nx - 1.001); v = Math.min(Math.max(v, 0), ny - 1.001);
+  const i = Math.floor(u), j = Math.floor(v), fu = u - i, fv = v - j, a = j * nx + i;
+  return G2[a] * (1 - fu) * (1 - fv) + G2[a + 1] * fu * (1 - fv) + G2[a + nx] * (1 - fu) * fv + G2[a + nx + 1] * fu * fv;
+}
+
+function boxBlur(a, w, h, r, passes) {   // separable box blur (edges clamped), returns a new array
+  let src = a;
+  for (let p = 0; p < passes; p++) {
+    const tmp = new Float32Array(w * h), dst = new Float32Array(w * h), n = 2 * r + 1;
+    for (let y = 0; y < h; y++) {
+      const o = y * w; let s = 0;
+      for (let k = -r; k <= r; k++) s += src[o + Math.min(Math.max(k, 0), w - 1)];
+      for (let x = 0; x < w; x++) { tmp[o + x] = s / n; s += src[o + Math.min(x + r + 1, w - 1)] - src[o + Math.max(x - r, 0)]; }
+    }
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let k = -r; k <= r; k++) s += tmp[Math.min(Math.max(k, 0), h - 1) * w + x];
+      for (let y = 0; y < h; y++) { dst[y * w + x] = s / n; s += tmp[Math.min(y + r + 1, h - 1) * w + x] - tmp[Math.max(y - r, 0) * w + x]; }
+    }
+    src = dst;
+  }
+  return src;
+}
+
+function maxFilter(a, w, h, r) {
+  const t = new Float32Array(w * h), o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let m = -1e9; for (let k = Math.max(0, x - r); k <= Math.min(w - 1, x + r); k++) m = Math.max(m, a[y * w + k]); t[y * w + x] = m; }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let m = -1e9; for (let k = Math.max(0, y - r); k <= Math.min(h - 1, y + r); k++) m = Math.max(m, t[k * w + x]); o[y * w + x] = m; }
+  return o;
+}
+
+async function buildScan(store, opts, progress) {
+  const t0 = performance.now(), timing = {};
+  for (const v of store.views) await v.ready;
+  const views = store.views.filter(v => v.blob && !v.dead);
+  if (!views.length) throw new Error('No views were kept yet. Move the page slowly in front of the camera first.');
+  const { w0, h0, gx, gy } = store;
+  // ---- output size from the best resolution reached over most of the page
+  const best = store.bestRes().filter(q => q > 0).sort((a, b) => a - b);
+  const R = best.length ? best[Math.floor(best.length * 0.7)] : 1;
+  let Wo = Math.round(Math.min(SB.maxW, Math.max(SB.minW, R * w0 * SB.upFactor)) / 50) * 50;
+  if (opts && opts.width) Wo = opts.width;
+  const S = Wo / w0, Ho = Math.round(h0 * S);
+  const Wr = Math.round(Wo / 2), Hr = Math.round(Ho / 2), Sr = Wr / w0;            // reference grid (half size)
+  const C = SB.cell, Wl = Math.ceil(Wr / C), Hl = Math.ceil(Hr / C);              // low-res cells on the reference grid
+  progress(`Making the scan from ${views.length} views at ${Wo} × ${Ho} pixels`, 0.02);
+
+  // ---- per-view geometry on the low-res cell grid: frame pixels per page pixel (local resolution)
+  const rBest = new Float32Array(Wl * Hl);
+  for (const v of views) {
+    const map = viewMapper(v, w0, h0, gx, gy);
+    v.rmap = new Float32Array(Wl * Hl);
+    for (let j = 0; j < Hl; j++) for (let i = 0; i < Wl; i++) {
+      const px = ((i + 0.5) * C + 0.5) / Sr - 0.5, py = ((j + 0.5) * C + 0.5) / Sr - 0.5;
+      const a = map(px, py), b = map(px + 1, py), c = map(px, py + 1);
+      const fm = SB.featherFrac;
+      if (!(a[0] > fm * v.fw && a[0] < (1 - fm) * v.fw && a[1] > fm * v.fh && a[1] < (1 - fm) * v.fh)) continue;
+      const det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      const r = Math.sqrt(Math.abs(det)) * v.blurF;
+      v.rmap[j * Wl + i] = r; if (r > rBest[j * Wl + i]) rBest[j * Wl + i] = r;
+    }
+  }
+
+  // ---- pass A: flat-field every view and build the reference (half size)
+  const refAcc = new Float32Array(Wr * Hr * 3), refW = new Float32Array(Wr * Hr);
+  const fwarp = async (v, step) => {
+    const id = await decodeView(v);
+    const map = viewMapper(v, w0, h0, gx, gy);
+    const [mx, my] = denseMaps((x, y) => map((x + 0.5) / Sr - 0.5, (y + 0.5) / Sr - 0.5), Wr, Hr, step || 4);
+    const src = cv.matFromImageData(id), dst = new cv.Mat();
+    const MX = cv.matFromArray(Hr, Wr, cv.CV_32F, mx), MY = cv.matFromArray(Hr, Wr, cv.CV_32F, my);
+    cv.remap(src, dst, MX, MY, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0, 0, 0, 0));
+    const px = Uint8Array.from(dst.data);
+    [src, dst, MX, MY].forEach(m => m.delete());
+    const feather = new Float32Array(Wr * Hr), fp = SB.featherFrac * Math.min(v.fw, v.fh);
+    for (let k = 0; k < Wr * Hr; k++) {
+      const d = Math.min(mx[k], v.fw - 1 - mx[k], my[k], v.fh - 1 - my[k]);
+      feather[k] = d <= 0 ? 0 : Math.min(1, d / fp);
+    }
+    return { px, feather, mx, my };
+  };
+  let n = 0;
+  for (const v of views) {
+    const { px, feather } = await fwarp(v);
+    // background (paper brightness and colour) on the low-res cells: weighted block mean, then max filter, then smooth
+    const bg = [new Float32Array(Wl * Hl), new Float32Array(Wl * Hl), new Float32Array(Wl * Hl)], bw = new Float32Array(Wl * Hl);
+    for (let y = 0; y < Hr; y++) for (let x = 0; x < Wr; x++) {
+      const k = y * Wr + x, f = feather[k]; if (f < 0.5) continue;
+      const c = ((y / C) | 0) * Wl + ((x / C) | 0);
+      bg[0][c] += px[4 * k]; bg[1][c] += px[4 * k + 1]; bg[2][c] += px[4 * k + 2]; bw[c] += 1;
+    }
+    const lum = new Float32Array(Wl * Hl);
+    for (let c = 0; c < Wl * Hl; c++) if (bw[c] > C * C * 0.3) { for (let ch = 0; ch < 3; ch++) bg[ch][c] /= bw[c]; lum[c] = 0.299 * bg[0][c] + 0.587 * bg[1][c] + 0.114 * bg[2][c]; } else bw[c] = 0;
+    // pick, for each cell, the brightest nearby cell (paper between text lines), keeping its colour
+    const rad = Math.max(2, Math.round(0.03 * Wl));
+    const lmax = maxFilter(lum, Wl, Hl, rad);
+    const B = [new Float32Array(Wl * Hl), new Float32Array(Wl * Hl), new Float32Array(Wl * Hl)];
+    const vals = []; for (let c = 0; c < Wl * Hl; c++) if (bw[c]) vals.push(lmax[c]);
+    vals.sort((a, b) => a - b); const med = vals.length ? vals[vals.length >> 1] : 200;
+    // colour of the paper near each cell: average colour of cells whose brightness is near the local max
+    const sumC = [new Float32Array(Wl * Hl), new Float32Array(Wl * Hl), new Float32Array(Wl * Hl)], sumW = new Float32Array(Wl * Hl);
+    for (let c = 0; c < Wl * Hl; c++) if (bw[c] && lum[c] > 0.92 * lmax[c]) { for (let ch = 0; ch < 3; ch++) sumC[ch][c] = bg[ch][c]; sumW[c] = 1; }
+    const sW = boxBlur(sumW, Wl, Hl, rad, 2), sC = sumC.map(a => boxBlur(a, Wl, Hl, rad, 2));
+    const L = boxBlur(lmax, Wl, Hl, Math.max(1, rad >> 1), 2);
+    for (let c = 0; c < Wl * Hl; c++) {
+      const l = Math.max(L[c], 0.5 * med, 8);
+      let r = sC[0][c], g = sC[1][c], b = sC[2][c], s = sW[c];
+      if (s < 1e-3) { r = g = b = 1; s = 1; }
+      const cl = (0.299 * r + 0.587 * g + 0.114 * b) / s || 1;
+      for (let ch = 0; ch < 3; ch++) B[ch][c] = Math.max(1, l * ([r, g, b][ch] / s) / cl);
+    }
+    v.B = B; v.bgMed = med;
+    // accumulate reflectance into the reference, preferring close and steady views
+    for (let y = 0; y < Hr; y++) for (let x = 0; x < Wr; x++) {
+      const k = y * Wr + x, f = feather[k]; if (f <= 0) continue;
+      const u = (x + 0.5) / C - 0.5, vv = (y + 0.5) / C - 0.5, c = Math.min(Hl - 1, (y / C) | 0) * Wl + Math.min(Wl - 1, (x / C) | 0);
+      const rr = v.rmap[c] / Math.max(rBest[c], 1e-6); if (!(rr > 0)) continue;
+      const w = f * rr ** 4;
+      refAcc[3 * k] += w * px[4 * k] / lerpGrid(B[0], Wl, Hl, u, vv);
+      refAcc[3 * k + 1] += w * px[4 * k + 1] / lerpGrid(B[1], Wl, Hl, u, vv);
+      refAcc[3 * k + 2] += w * px[4 * k + 2] / lerpGrid(B[2], Wl, Hl, u, vv);
+      refW[k] += w;
+    }
+    progress(`Evening out the lighting: view ${++n} of ${views.length}`, 0.02 + 0.25 * n / views.length);
+  }
+  const ref = new Float32Array(Wr * Hr * 3), refG = new Uint8Array(Wr * Hr);
+  for (let k = 0; k < Wr * Hr; k++) if (refW[k] > 0) {
+    for (let ch = 0; ch < 3; ch++) ref[3 * k + ch] = refAcc[3 * k + ch] / refW[k];
+    refG[k] = Math.min(255, Math.round(200 * (0.299 * ref[3 * k] + 0.587 * ref[3 * k + 1] + 0.114 * ref[3 * k + 2])));
+  }
+  timing.passA = performance.now() - t0;
+
+  // ---- pass B: fine alignment (dense optical flow to the reference) and local sharpness per view
+  const fs = SB.flowScale, Wf = Math.round(Wr * fs), Hf = Math.round(Hr * fs);
+  const refM = cv.matFromArray(Hr, Wr, cv.CV_8U, refG), refS = new cv.Mat(); cv.resize(refM, refS, new cv.Size(Wf, Hf), 0, 0, cv.INTER_AREA);
+  // texture confidence of the reference (flow is only trusted where there is writing)
+  const gxm = new cv.Mat(), gym = new cv.Mat(); cv.Sobel(refS, gxm, cv.CV_32F, 1, 0); cv.Sobel(refS, gym, cv.CV_32F, 0, 1);
+  const tex = new Float32Array(Wf * Hf); { const a = gxm.data32F, b = gym.data32F; for (let k = 0; k < Wf * Hf; k++) tex[k] = Math.min(1, (a[k] * a[k] + b[k] * b[k]) / 4000); }
+  [gxm, gym].forEach(m => m.delete());
+  const sharpBest = new Float32Array(Wl * Hl);
+  const tB = performance.now(); n = 0;
+  for (const v of views) {
+    const { px, feather } = await fwarp(v);
+    const g = new Uint8Array(Wr * Hr);
+    for (let k = 0; k < Wr * Hr; k++) {
+      if (feather[k] <= 0) continue;
+      const x = k % Wr, y = (k / Wr) | 0, u = (x + 0.5) / C - 0.5, vv = (y + 0.5) / C - 0.5;
+      const gl = 0.299 * px[4 * k] / lerpGrid(v.B[0], Wl, Hl, u, vv) + 0.587 * px[4 * k + 1] / lerpGrid(v.B[1], Wl, Hl, u, vv) + 0.114 * px[4 * k + 2] / lerpGrid(v.B[2], Wl, Hl, u, vv);
+      g[k] = Math.min(255, Math.round(200 * gl));
+    }
+    const gM = cv.matFromArray(Hr, Wr, cv.CV_8U, g), gS = new cv.Mat(); cv.resize(gM, gS, new cv.Size(Wf, Hf), 0, 0, cv.INTER_AREA);
+    const flow = new cv.Mat();
+    cv.calcOpticalFlowFarneback(refS, gS, flow, 0.5, 4, 21, 4, 5, 1.1, 0);
+    // confidence-weighted smoothing; no confidence -> no correction
+    const fd = flow.data32F, fx = new Float32Array(Wf * Hf), fy = new Float32Array(Wf * Hf), cf = new Float32Array(Wf * Hf);
+    for (let k = 0; k < Wf * Hf; k++) {
+      const x = k % Wf, y = (k / Wf) | 0, kr = Math.min(Hr - 1, Math.round(y / fs)) * Wr + Math.min(Wr - 1, Math.round(x / fs));
+      const c = tex[k] * (feather[kr] > 0.6 ? 1 : 0) * (refW[kr] > 0 ? 1 : 0);
+      cf[k] = c; fx[k] = fd[2 * k] * c; fy[k] = fd[2 * k + 1] * c;
+    }
+    const rs = Math.max(4, Math.round(0.012 * Wf));
+    const sx = boxBlur(fx, Wf, Hf, rs, 3), sy = boxBlur(fy, Wf, Hf, rs, 3), sc = boxBlur(cf, Wf, Hf, rs, 3);
+    v.flow = { w: Wf, h: Hf, x: new Float32Array(Wf * Hf), y: new Float32Array(Wf * Hf) };
+    let mag = 0, nm = 0;
+    for (let k = 0; k < Wf * Hf; k++) { const d = sc[k] + 0.02; v.flow.x[k] = sx[k] / d / fs; v.flow.y[k] = sy[k] / d / fs; if (sc[k] > 0.05) { mag += Math.hypot(v.flow.x[k], v.flow.y[k]); nm++; } }   // in reference px
+    v.flowMean = nm ? mag / nm : 0;
+    // local sharpness: band-pass energy of this view in each low-res cell
+    const b1 = new cv.Mat(), b2 = new cv.Mat(); cv.GaussianBlur(gM, b1, new cv.Size(0, 0), 0.8); cv.GaussianBlur(gM, b2, new cv.Size(0, 0), 2.0);
+    const d1 = b1.data, d2 = b2.data, sh = new Float32Array(Wl * Hl), sn = new Float32Array(Wl * Hl);
+    for (let k = 0; k < Wr * Hr; k++) {
+      if (feather[k] < 0.3) continue;
+      const x = k % Wr, y = (k / Wr) | 0, c = ((y / C) | 0) * Wl + ((x / C) | 0), e = d1[k] - d2[k];
+      sh[c] += e * e; sn[c]++;
+    }
+    for (let c = 0; c < Wl * Hl; c++) sh[c] = sn[c] > C * C * 0.5 ? sh[c] / sn[c] : 0;
+    v.sharp = boxBlur(sh, Wl, Hl, 1, 1);
+    for (let c = 0; c < Wl * Hl; c++) if (v.sharp[c] > sharpBest[c]) sharpBest[c] = v.sharp[c];
+    [gM, gS, flow, b1, b2].forEach(m => m.delete());
+    progress(`Lining up views precisely: ${++n} of ${views.length}`, 0.27 + 0.3 * n / views.length);
+  }
+  [refM, refS].forEach(m => m.delete());
+  timing.passB = performance.now() - tB;
+
+  // ---- pass C: drizzle every view onto the full-size grid
+  const tC = performance.now();
+  const N = Wo * Ho, acc = new Float32Array(N * 3), accW = new Float32Array(N);
+  const step = C;   // output px between corrected grid points
+  n = 0;
+  for (const v of views) {
+    // per-view weight on low-res cells: sharpness relative to the sharpest view there, times relative resolution
+    const wl = new Float32Array(Wl * Hl);
+    for (let c = 0; c < Wl * Hl; c++) {
+      const s = sharpBest[c] > 0 ? v.sharp[c] / sharpBest[c] : 0, r = rBest[c] > 0 ? v.rmap[c] / rBest[c] : 0;
+      wl[c] = (s > 0 && r > 0) ? Math.max(1e-4, s ** SB.sharpPow * r) : 0;
+    }
+    const map = viewMapper(v, w0, h0, gx, gy);
+    const nx = Math.ceil((Wo - 1) / step) + 1, ny = Math.ceil((Ho - 1) / step) + 1;
+    const GX = new Float32Array(nx * ny), GY = new Float32Array(nx * ny);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const xo = i * step, yo = j * step, xr = (xo + 0.5) / 2 - 0.5, yr = (yo + 0.5) / 2 - 0.5;
+      const ff = v.flow, uf = (xr + 0.5) * fs - 0.5, vf = (yr + 0.5) * fs - 0.5;
+      const nof = opts && opts.noFlow, dxr = nof ? 0 : lerpGrid(ff.x, ff.w, ff.h, uf, vf), dyr = nof ? 0 : lerpGrid(ff.y, ff.w, ff.h, uf, vf);
+      const f = map((xo + 0.5 + 2 * dxr) / S - 0.5, (yo + 0.5 + 2 * dyr) / S - 0.5);
+      GX[j * nx + i] = f[0]; GY[j * nx + i] = f[1];
+    }
+    const id = await decodeView(v), P = id.data, fw = id.width, fh = id.height, fp = SB.featherFrac * Math.min(fw, fh);
+    for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+      // cell constants: background colour and view weight
+      const xr = ((i + 0.5) * step + 0.5) / 2 - 0.5, yr = ((j + 0.5) * step + 0.5) / 2 - 0.5;
+      const ul = (xr + 0.5) / C - 0.5, vl = (yr + 0.5) / C - 0.5;
+      const wcell = lerpGrid(wl, Wl, Hl, ul, vl); if (!(wcell > 0)) continue;
+      const iB0 = 1 / lerpGrid(v.B[0], Wl, Hl, ul, vl), iB1 = 1 / lerpGrid(v.B[1], Wl, Hl, ul, vl), iB2 = 1 / lerpGrid(v.B[2], Wl, Hl, ul, vl);
+      const a = j * nx + i, quad = [a, a + 1, a + nx + 1, a + nx];
+      for (const tri of [[0, 1, 2], [0, 2, 3]]) {
+        const k0 = quad[tri[0]], k1 = quad[tri[1]], k2 = quad[tri[2]];
+        const x0 = GX[k0], y0 = GY[k0], x1 = GX[k1], y1 = GY[k1], x2 = GX[k2], y2 = GY[k2];
+        const ou = [(k0 % nx) * step, (k1 % nx) * step, (k2 % nx) * step], ov = [((k0 / nx) | 0) * step, ((k1 / nx) | 0) * step, ((k2 / nx) | 0) * step];
+        const den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2); if (Math.abs(den) < 1e-6) continue;
+        const sOut = Math.sqrt(Math.abs((ou[1] - ou[0]) * (ov[2] - ov[0]) - (ou[2] - ou[0]) * (ov[1] - ov[0])) / Math.abs(den));   // output px per frame px
+        const hk = Math.max(1, sOut * SB.pixfrac);
+        const xa = Math.max(1, Math.ceil(Math.min(x0, x1, x2))), xb = Math.min(fw - 2, Math.floor(Math.max(x0, x1, x2)));
+        const ya = Math.max(1, Math.ceil(Math.min(y0, y1, y2))), yb = Math.min(fh - 2, Math.floor(Math.max(y0, y1, y2)));
+        for (let y = ya; y <= yb; y++) for (let x = xa; x <= xb; x++) {
+          const l0 = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / den, l1 = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / den, l2 = 1 - l0 - l1;
+          if (l0 < 0 || l1 < 0 || l2 < 0) continue;
+          const u = l0 * ou[0] + l1 * ou[1] + l2 * ou[2], w_ = l0 * ov[0] + l1 * ov[1] + l2 * ov[2];
+          const dB = Math.min(x, fw - 1 - x, y, fh - 1 - y), fe = dB >= fp ? 1 : dB / fp;
+          const p = 4 * (y * fw + x), r = P[p] * iB0, g = P[p + 1] * iB1, b = P[p + 2] * iB2;
+          // reject pixels that disagree with the reference (fingers, glare, things passing in front)
+          const kr = Math.min(Hr - 1, Math.max(0, Math.round((w_ + 0.5) / 2 - 0.5))) * Wr + Math.min(Wr - 1, Math.max(0, Math.round((u + 0.5) / 2 - 0.5)));
+          let wo = 1;
+          if (refW[kr] > 0) { const dd = Math.abs(0.299 * (r - ref[3 * kr]) + 0.587 * (g - ref[3 * kr + 1]) + 0.114 * (b - ref[3 * kr + 2])) / 0.15; wo = 1 / (1 + dd * dd * dd * dd); }
+          const W_ = wcell * fe * wo; if (W_ < 1e-7) continue;
+          if (hk <= 1.0001) {
+            const iu = Math.floor(u), iv = Math.floor(w_), fu = u - iu, fv = w_ - iv;
+            if (iu < 0 || iv < 0 || iu >= Wo - 1 || iv >= Ho - 1) continue;
+            const q = iv * Wo + iu, q3 = 3 * q, Wo3 = 3 * Wo;
+            let ww = W_ * (1 - fu) * (1 - fv); acc[q3] += ww * r; acc[q3 + 1] += ww * g; acc[q3 + 2] += ww * b; accW[q] += ww;
+            ww = W_ * fu * (1 - fv); acc[q3 + 3] += ww * r; acc[q3 + 4] += ww * g; acc[q3 + 5] += ww * b; accW[q + 1] += ww;
+            ww = W_ * (1 - fu) * fv; acc[q3 + Wo3] += ww * r; acc[q3 + Wo3 + 1] += ww * g; acc[q3 + Wo3 + 2] += ww * b; accW[q + Wo] += ww;
+            ww = W_ * fu * fv; acc[q3 + Wo3 + 3] += ww * r; acc[q3 + Wo3 + 4] += ww * g; acc[q3 + Wo3 + 5] += ww * b; accW[q + Wo + 1] += ww;
+          } else {
+            const ua = Math.max(0, Math.ceil(u - hk)), ub = Math.min(Wo - 1, Math.floor(u + hk)), va = Math.max(0, Math.ceil(w_ - hk)), vb = Math.min(Ho - 1, Math.floor(w_ + hk));
+            for (let yy = va; yy <= vb; yy++) {
+              const wy = 1 - Math.abs(yy - w_) / hk; if (wy <= 0) continue;
+              for (let xx = ua; xx <= ub; xx++) {
+                const wx = 1 - Math.abs(xx - u) / hk; if (wx <= 0) continue;
+                const ww = W_ * wx * wy, qq = yy * Wo + xx;
+                acc[3 * qq] += ww * r; acc[3 * qq + 1] += ww * g; acc[3 * qq + 2] += ww * b; accW[qq] += ww;
+              }
+            }
+          }
+        }
+      }
+    }
+    progress(`Combining views (drizzle): ${++n} of ${views.length}`, 0.57 + 0.35 * n / views.length);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  timing.passC = performance.now() - tC;
+
+  // ---- pass D: fill gaps, normalise paper to 1, light sharpening, 8-bit reflectance
+  const tD = performance.now();
+  let wmax = 0; for (let q = 0; q < N; q++) if (accW[q] > wmax) wmax = accW[q];
+  const wmin = wmax * 1e-5, out = acc, seen = new Uint8Array(N);   // divide in place
+  let unseen = 0;
+  for (let y = 0; y < Ho; y++) for (let x = 0; x < Wo; x++) {
+    const q = y * Wo + x;
+    if (accW[q] > wmin) { out[3 * q] /= accW[q]; out[3 * q + 1] /= accW[q]; out[3 * q + 2] /= accW[q]; seen[q] = 2; continue; }
+    const kr = Math.min(Hr - 1, (y / 2) | 0) * Wr + Math.min(Wr - 1, (x / 2) | 0);
+    if (refW[kr] > 0) { out[3 * q] = ref[3 * kr]; out[3 * q + 1] = ref[3 * kr + 1]; out[3 * q + 2] = ref[3 * kr + 2]; seen[q] = 1; }
+    else { out[3 * q] = out[3 * q + 1] = out[3 * q + 2] = 1; unseen++; }
+  }
+  // paper level per channel = histogram peak among bright pixels
+  const peak = [0, 0, 0];
+  for (let ch = 0; ch < 3; ch++) {
+    const h = new Float64Array(400);
+    for (let q = 0; q < N; q += 3) { if (!seen[q]) continue; const v_ = out[3 * q + ch]; if (v_ >= 0.4 && v_ < 1.6) h[Math.floor((v_ - 0.4) / 1.2 * 400)]++; }
+    let bi = 0, bv = -1; for (let i = 2; i < 398; i++) { const s_ = h[i - 2] + h[i - 1] + h[i] + h[i + 1] + h[i + 2]; if (s_ > bv) { bv = s_; bi = i; } }
+    peak[ch] = 0.4 + (bi + 0.5) / 400 * 1.2;
+  }
+  // light unsharp mask on luminance (no colour fringes)
+  const amt = (opts && opts.sharpen !== undefined) ? opts.sharpen : 0.6;
+  const Lm = new Float32Array(N); for (let q = 0; q < N; q++) Lm[q] = 0.299 * out[3 * q] + 0.587 * out[3 * q + 1] + 0.114 * out[3 * q + 2];
+  const Lb = boxBlur(Lm, Wo, Ho, 1, 2);
+  const refl = new Uint8ClampedArray(N * 4);
+  for (let q = 0; q < N; q++) {
+    const d = amt * (Lm[q] - Lb[q]);
+    for (let ch = 0; ch < 3; ch++) refl[4 * q + ch] = Math.round(230 * (out[3 * q + ch] + d) / peak[ch]);
+    refl[4 * q + 3] = seen[q] ? 255 : 0;   // alpha 0 = never seen
+  }
+  // detail map: sharp strokes (pencil, print) score high, blurry show-through from the back scores low
+  // band-pass (fine blur minus coarse blur) so camera noise doesn't count as detail
+  const Lf = boxBlur(Lm, Wo, Ho, 1, 1), Lb2 = boxBlur(Lm, Wo, Ho, 3, 2), Dm = new Float32Array(N), sL = 1 / (0.299 * peak[0] + 0.587 * peak[1] + 0.114 * peak[2]);
+  for (let q = 0; q < N; q++) Dm[q] = Math.abs(Lf[q] - Lb2[q]) * sL;
+  const Dx = maxFilter(Dm, Wo, Ho, 2), detail = new Uint8Array(N);
+  // judge sharpness against the writing nearby: in an area only seen blurry, its own text is the sharpest thing
+  // there and must survive; show-through is much blurrier than the front text around it
+  const sc4 = 4, Ws = Math.ceil(Wo / sc4), Hs = Math.ceil(Ho / sc4), Ds = new Float32Array(Ws * Hs);
+  for (let y = 0; y < Ho; y++) for (let x = 0; x < Wo; x++) { const c = ((y / sc4) | 0) * Ws + ((x / sc4) | 0), v_ = Dx[y * Wo + x]; if (v_ > Ds[c]) Ds[c] = v_; }
+  const Dloc = boxBlur(maxFilter(Ds, Ws, Hs, Math.round(0.012 * Wo / sc4) + 2), Ws, Hs, 3, 1);
+  for (let y = 0; y < Ho; y++) for (let x = 0; x < Wo; x++) {
+    const q = y * Wo + x, loc = Math.max(Dloc[((y / sc4) | 0) * Ws + ((x / sc4) | 0)], 0.045);
+    detail[q] = Math.min(255, Math.round(255 * Math.max(Dx[q] / 0.08, 0.85 * Dx[q] / loc)));
+  }
+  // edge trim: non-paper stuff (hands, background) connected to the page border, within a band along the edges
+  const trim = new Uint8Array(N), band = Math.round(0.08 * Math.min(Wo, Ho)), qu = new Int32Array(N); let qh = 0, qt = 0;
+  const nonPaper = (q) => {
+    if (!seen[q]) return true;
+    const r = refl[4 * q] / 230, g = refl[4 * q + 1] / 230, b = refl[4 * q + 2] / 230, L = 0.299 * r + 0.587 * g + 0.114 * b;
+    return L < 0.72 || Math.max(r, g, b) - Math.min(r, g, b) > 0.14;
+  };
+  const inBand = (x, y) => x < band || y < band || x >= Wo - band || y >= Ho - band;
+  for (let x = 0; x < Wo; x++) for (const y of [0, Ho - 1]) { const q = y * Wo + x; if (!trim[q] && nonPaper(q)) { trim[q] = 1; qu[qt++] = q; } }
+  for (let y = 0; y < Ho; y++) for (const x of [0, Wo - 1]) { const q = y * Wo + x; if (!trim[q] && nonPaper(q)) { trim[q] = 1; qu[qt++] = q; } }
+  while (qh < qt) {
+    const q = qu[qh++], x = q % Wo, y = (q / Wo) | 0;
+    if (x > 0 && !trim[q - 1] && inBand(x - 1, y) && nonPaper(q - 1)) { trim[q - 1] = 1; qu[qt++] = q - 1; }
+    if (x < Wo - 1 && !trim[q + 1] && inBand(x + 1, y) && nonPaper(q + 1)) { trim[q + 1] = 1; qu[qt++] = q + 1; }
+    if (y > 0 && !trim[q - Wo] && inBand(x, y - 1) && nonPaper(q - Wo)) { trim[q - Wo] = 1; qu[qt++] = q - Wo; }
+    if (y < Ho - 1 && !trim[q + Wo] && inBand(x, y + 1) && nonPaper(q + Wo)) { trim[q + Wo] = 1; qu[qt++] = q + Wo; }
+  }
+  { // grow 3 px to cover the soft rim around trimmed areas
+    const t2 = boxBlur(Float32Array.from(trim), Wo, Ho, 3, 1);
+    for (let q = 0; q < N; q++) if (t2[q] > 0.01) trim[q] = 1;
+  }
+  let trimmed = 0; for (let q = 0; q < N; q++) trimmed += trim[q];
+  // paper colour: median background colour of the views; near-neutral is treated as white
+  const cols = views.map(v => { let r = 0, g = 0, b = 0, n_ = 0; for (let c = 0; c < Wl * Hl; c++) if (v.rmap[c] > 0) { r += v.B[0][c]; g += v.B[1][c]; b += v.B[2][c]; n_++; } return n_ ? [r / n_, g / n_, b / n_] : null; }).filter(Boolean);
+  const med = ch => { const a = cols.map(c => c[ch]).sort((x, y) => x - y); return a[a.length >> 1]; };
+  let paper = [med(0), med(1), med(2)]; const pm = Math.max(...paper); paper = paper.map(c => c / pm);
+  const sat = 1 - Math.min(...paper);
+  const paperSeen = paper.slice(), paperCoDefault = sat > 0.30 ? 'seen' : 'white';   // a camera colour cast can look like pale coloured paper
+  // ink level: dark end of the luminance histogram (for the contrast stretch)
+  const hl = new Float64Array(256); for (let q = 0; q < N; q += 2) if (refl[4 * q + 3]) hl[Math.round(0.299 * refl[4 * q] + 0.587 * refl[4 * q + 1] + 0.114 * refl[4 * q + 2])]++;
+  let tot = 0; for (let i = 0; i < 256; i++) tot += hl[i];
+  let cum = 0, ink = 0; for (let i = 0; i < 256; i++) { cum += hl[i]; if (cum > tot * 0.005) { ink = i; break; } }
+  timing.passD = performance.now() - tD; timing.total = performance.now() - t0;
+  const viewsInfo = views.map(v => ({ frame: v.frame, flowMean: +v.flowMean.toFixed(2) }));
+  return { w: Wo, h: Ho, refl, detail, trim, trimmed: trimmed / N, paper: paperSeen, paperDefault: paperCoDefault, ink: ink / 230, unseen: unseen / N, nViews: views.length, timing, viewsInfo };
+}
+
+// ---------------------------------------------------------------------------
 // worker-main.js — runs OpenCV + tracker off the main thread.
 // Messages in:  init{cvUrl} | outline{bitmap,x,y} | start{quad,aspect} | frame{bitmap} | memory{w} | reset
 // Messages out: ready | outline{...} | result{...} | memory{...} | error{msg}
 // ---------------------------------------------------------------------------
 self.wlog = (m) => postMessage({ type: 'log', msg: String(m) });
-let T = null, canvas = null, ctx = null, outlineFrame = null, outlineInfo = null;
+let T = null, canvas = null, ctx = null, outlineFrame = null, outlineInfo = null, VSTORE = null;
 
 async function loadCV(url) {
   // try the given URL, then a second CDN
@@ -1662,6 +2143,9 @@ self.onmessage = async (e) => {
       if (!outlineFrame) throw new Error('no outline frame');
       T.prep(outlineFrame);
       let res = T.start(new Float64Array(msg.quad), msg.aspect, outlineInfo && outlineInfo.pageLab, outlineInfo && outlineInfo.pageTol);
+      // the clicked frame (still on the canvas) is the first kept view: the user checked its outline
+      VSTORE = new ViewStore(T.mem.w0, T.mem.h0, T.mesh.gx, T.mesh.gy);
+      if (res.Hfull) VSTORE.consider(0, res.Hfull, T.mesh.d, T.fullSize[0], T.fullSize[1], 0, 1, canvas, true);
       if ((msg.pausedMs || 0) > 300) res = T.startAfterPause();
       res.coverage = T.mem.coverage();
       postMessage(Object.assign({ type: 'result' }, res));
@@ -1670,7 +2154,11 @@ self.onmessage = async (e) => {
       if (!T.mem) { rgba.delete(); postMessage({ type: 'result', state: 'IDLE' }); return; }
       T.prep(rgba);
       const res = T.step();
-      if (T.rgba === rgba) { /* tracker keeps a reference only for this frame */ }
+      if (VSTORE && T.state === 'TRACKING' && res.Hfull && res.info) {
+        const ncc = res.info.ncc !== null && res.info.ncc !== undefined ? res.info.ncc : (res.info.ncc2 || 0) - 0.1;
+        if (VSTORE.consider(T.frameIdx, res.Hfull, T.mesh.d, T.fullSize[0], T.fullSize[1], (res.info.speed || 0) / T.k, ncc, canvas)) res.keptView = true;
+      }
+      res.views = VSTORE ? VSTORE.count() : 0;
       res.coverage = (T.frameIdx % 15 === 0) ? T.mem.coverage() : undefined;
       res.pts = T.state !== 'SEARCHING' ? Array.from(T.ptsImg) : [];
       res.pyrMs = T.mem.lastPyrMs; res.box = T.mem.lastBox; res.k = T.k; res.w0 = T.mem.w0; res.h0 = T.mem.h0; res.gx = T.mesh.gx; res.gy = T.mesh.gy;
@@ -1678,7 +2166,16 @@ self.onmessage = async (e) => {
       postMessage(Object.assign({ type: 'result' }, res));
     } else if (msg.type === 'memory') {
       postMessage({ type: 'memory', preview: memoryPreview(msg.w || 220), full: msg.full ? memoryFull() : null });
+    } else if (msg.type === 'build') {
+      try {
+        const r = await buildScan(VSTORE || { views: [] }, msg.opts || {}, (text, frac) => postMessage({ type: 'buildProgress', text, frac }));
+        postMessage(Object.assign({ type: 'scan' }, r), [r.refl.buffer, r.detail.buffer, r.trim.buffer]);
+      } catch (err) { postMessage({ type: 'buildError', msg: String(err && err.message || err), stack: String(err && err.stack || '') }); }
+    } else if (msg.type === 'resume') {
+      if (T && T.mem) { T._toSearch('resume'); }
+      postMessage({ type: 'result', state: T && T.mem ? T.state : 'IDLE', info: {} });
     } else if (msg.type === 'reset') {
+      VSTORE = null;
       if (T && T.mem) { const old = T.mem; T.mem = null; old.dispose(); }
       if (T) T.state = 'IDLE';
       postMessage({ type: 'result', state: 'IDLE' });
@@ -1753,11 +2250,24 @@ let lastRgba = null;
         if (m.info && m.info.relocked) foundUntil = performance.now() + 1500;
         if (m.state === 'SEARCHING') { if (!prev || prev.state !== 'SEARCHING') searchSince = performance.now(); }
         if (m.coverage !== undefined) $('covText').textContent = 'Captured: ' + Math.round(m.coverage * 100) + '%';
+        if (m.views !== undefined) { $('viewsText').textContent = `Views kept for the scan: ${m.views}`; $('doneBtn').hidden = !(m.views > 0); }
         guidance(m);
       }
       fpsT.push(performance.now()); if (fpsT.length > 30) fpsT.shift();
       if (qs.get('debug') || $('dbgToggle').checked) showDebug(m);
       if (window.__resultResolve) { const r = window.__resultResolve; window.__resultResolve = null; r(m); }
+    }
+    else if (m.type === 'buildProgress') {
+      $('buildText').textContent = m.text; $('buildBar').style.width = Math.round(100 * m.frac) + '%'; setMsg(m.text);
+    }
+    else if (m.type === 'buildError') {
+      console.error(m.stack || m.msg); $('building').hidden = true; mode = 'tracking'; worker.postMessage({ type: 'resume' });
+      setMsg('Could not make the scan: ' + m.msg);
+      if (window.__scanResolve) { const r = window.__scanResolve; window.__scanResolve = null; r({ error: m.msg }); }
+    }
+    else if (m.type === 'scan') {
+      $('building').hidden = true; scan = m; showResult();
+      if (window.__scanResolve) { const r = window.__scanResolve; window.__scanResolve = null; r({ w: m.w, h: m.h, nViews: m.nViews, timing: m.timing, unseen: m.unseen, paper: m.paper, ink: m.ink, viewsInfo: m.viewsInfo }); }
     }
     else if (m.type === 'memory') {
       if (m.preview) drawCoverage(m.preview);
@@ -1922,8 +2432,71 @@ let lastRgba = null;
     worker.postMessage({ type: 'start', quad: outline.quad, aspect: outline.aspect, pausedMs });
   };
   $('cancelBtn').onclick = () => { mode = 'idle'; outline = null; unfreeze(); $('startBtn').hidden = true; $('cancelBtn').hidden = true; setMsg('Hold the page upright with the whole page in view, then click it.'); };
-  $('newBtn').onclick = () => { mode = 'idle'; outline = null; lastRes = null; unfreeze(); worker.postMessage({ type: 'reset' }); $('startBtn').hidden = true; $('cancelBtn').hidden = true; cctx.clearRect(0, 0, covCanvas.width, covCanvas.height); $('covText').textContent = ''; setMsg('Hold the page upright with the whole page in view, then click it.'); };
-  $('doneBtn').onclick = () => { if (mode === 'tracking') { worker.postMessage({ type: 'memory', w: 220, full: true }); setMsg('Saved a preview of the page memory. (The full-resolution stitched scan comes in a later version.)'); } };
+  $('newBtn').onclick = () => { if (mode === 'building') return; $('result').hidden = true; $('doneBtn').hidden = true; $('viewsText').textContent = ''; scan = null; mode = 'idle'; outline = null; lastRes = null; unfreeze(); worker.postMessage({ type: 'reset' }); $('startBtn').hidden = true; $('cancelBtn').hidden = true; cctx.clearRect(0, 0, covCanvas.width, covCanvas.height); $('covText').textContent = ''; setMsg('Hold the page upright with the whole page in view, then click it.'); };
+  // ---------------- the scan: build, show, adjust, save ----------------
+  let scan = null, renderPending = false;
+  function makeScan(opts) {
+    if (mode !== 'tracking') return false;
+    mode = 'building'; $('building').hidden = false; $('buildBar').style.width = '0%'; $('buildText').textContent = 'Making the scan…';
+    setBadge('IDLE'); setMsg('Making the scan. This takes a little while; the camera is paused.');
+    worker.postMessage({ type: 'build', opts: opts || {} }); return true;
+  }
+  $('doneBtn').onclick = () => makeScan();
+  function showResult() {
+    mode = 'result'; $('result').hidden = false; $('doneBtn').hidden = true; $('startBtn').hidden = true; $('cancelBtn').hidden = true;
+    $('badge').textContent = 'Scan ready'; $('badge').className = 'badge ok';
+    const c = $('scanCanvas'); c.width = scan.w; c.height = scan.h; c.classList.remove('zoom'); $('paperSel').value = scan.paperDefault || 'white';
+    renderScan();
+    const secs = (scan.timing.total / 1000).toFixed(1);
+    let info = `${scan.w} × ${scan.h} pixels from ${scan.nViews} views (${secs} s).`;
+    if (scan.unseen > 0.02) info += ` About ${Math.round(scan.unseen * 100)}% of the page was never seen; it shows light grey.`;
+    $('scanInfo').textContent = info;
+    setMsg('Your scan is ready. Adjust the clean-up if text from the back shows through, then press Save PNG. Click the scan to zoom.');
+  }
+  function renderScan() {
+    const c = $('scanCanvas'), cx = c.getContext('2d'), N = scan.w * scan.h, src = scan.refl;
+    const cl = Number($('cleanR').value) / 100, modeS = $('scanMode').value, trimOn = $('trimC').checked, det = scan.detail, trim = scan.trim;
+    // clean-up: faint AND blurry marks (show-through from the back) are pushed to white much harder than faint but sharp ones (pencil)
+    const black = Math.min(0.35, Math.max(0, scan.ink * 0.85)) * cl, LUTS = [];
+    for (let k = 0; k < 16; k++) {
+      const dn = Math.min(1, k / 10), white = 1 - cl * (0.34 * (1 - dn) + 0.05 * dn), lut = new Uint8ClampedArray(256);
+      for (let v = 0; v < 256; v++) { const r = v / 230; lut[v] = Math.round(255 * Math.min(1, Math.max(0, (r - black) / (white - black)))); }
+      LUTS.push(lut);
+    }
+    const paper = modeS === 'colour' && $('paperSel').value === 'seen' ? scan.paper : [1, 1, 1];
+    const id = cx.createImageData(scan.w, scan.h), d = id.data;
+    const unseenRGB = paper.map(p => Math.round(255 * p * 0.86));
+    for (let q = 0; q < N; q++) {
+      const p = 4 * q; d[p + 3] = 255;
+      if (trimOn && trim[q]) { d[p] = 255 * paper[0]; d[p + 1] = 255 * paper[1]; d[p + 2] = 255 * paper[2]; continue; }
+      if (src[p + 3] === 0) { d[p] = unseenRGB[0]; d[p + 1] = unseenRGB[1]; d[p + 2] = unseenRGB[2]; continue; }
+      if (modeS === 'detail') { d[p] = d[p + 1] = d[p + 2] = det[q]; continue; }   // troubleshooting view
+      const lut = LUTS[det[q] >> 4];
+      if (modeS === 'colour') { d[p] = lut[src[p]] * paper[0]; d[p + 1] = lut[src[p + 1]] * paper[1]; d[p + 2] = lut[src[p + 2]] * paper[2]; }
+      else {
+        let L = lut[Math.round(0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2])];
+        if (modeS === 'bw') L = L > 150 ? 255 : 0;
+        d[p] = d[p + 1] = d[p + 2] = L;
+      }
+    }
+    cx.putImageData(id, 0, 0);
+  }
+  const rerender = () => { if (renderPending || !scan) return; renderPending = true; requestAnimationFrame(() => { renderPending = false; renderScan(); }); };
+  $('cleanR').oninput = rerender; $('scanMode').onchange = rerender; $('trimC').onchange = rerender; $('paperSel').onchange = rerender;
+  $('scanCanvas').onclick = () => $('scanCanvas').classList.toggle('zoom');
+  $('saveBtn').onclick = () => {
+    $('scanCanvas').toBlob(b => {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+      a.download = 'scan-' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.png'; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      setMsg('Saved the scan as a PNG (check your Downloads folder).');
+    }, 'image/png');
+  };
+  $('keepBtn').onclick = () => {
+    $('result').hidden = true; mode = 'tracking'; $('doneBtn').hidden = false; worker.postMessage({ type: 'resume' });
+    setMsg('Show the page again (same side facing the camera). Bring it close where the scan looks soft.');
+  };
+  window.__makeScan = (opts) => new Promise(r => { window.__scanResolve = r; if (mode === 'result') { $('result').hidden = true; mode = 'tracking'; } if (!makeScan(opts)) r({ error: 'not tracking' }); });
   let rec = null, chunks = [];
   $('recBtn').onclick = () => {
     if (!source || source.kind !== 'camera') return;
@@ -1957,6 +2530,7 @@ let lastRgba = null;
       const res = await p; window.__results.push({ state: res.state, Hfull: res.Hfull, info: res.info, timing: res.timing, pyrMs: res.pyrMs, box: res.box });
       drawFrame(show); show.close();
     }
+    if (qs.get('build')) window.__scanInfo = await window.__makeScan();
     window.__done = true;
   }
 
