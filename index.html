@@ -1138,6 +1138,14 @@ class Tracker {
     this.state = 'TRACKING';
     return this._result(H, { reason: 'start' });
   }
+  // Start after the picture was paused for the outline: the page has probably moved since that frame, so
+  // don't trust frame-to-frame tracking from it. Remember the start pose and re-find the page with the full checks.
+  startAfterPause() {
+    if (!this.mem || !this.H) return this._result(null, {});
+    this._rememberPose(this.H);
+    this._toSearch('start-after-pause');
+    return this._result(null, { reason: 'start-after-pause' });
+  }
   _enterTracking(H) {
     this.H = H; this.Hhist = [H, H];
     this.ptsImg = new Float32Array(0); this.ptsPage = new Float32Array(0); this.good = new Uint8Array(0);
@@ -1653,7 +1661,8 @@ self.onmessage = async (e) => {
     } else if (msg.type === 'start') {
       if (!outlineFrame) throw new Error('no outline frame');
       T.prep(outlineFrame);
-      const res = T.start(new Float64Array(msg.quad), msg.aspect, outlineInfo && outlineInfo.pageLab, outlineInfo && outlineInfo.pageTol);
+      let res = T.start(new Float64Array(msg.quad), msg.aspect, outlineInfo && outlineInfo.pageLab, outlineInfo && outlineInfo.pageTol);
+      if ((msg.pausedMs || 0) > 300) res = T.startAfterPause();
       res.coverage = T.mem.coverage();
       postMessage(Object.assign({ type: 'result' }, res));
     } else if (msg.type === 'frame') {
@@ -1692,7 +1701,7 @@ let lastRgba = null;
   const view = $('view'), vctx = view.getContext('2d');
   const video = $('video');
   const msgEl = $('msg'), badge = $('badge'), dbg = $('debug'), covCanvas = $('coverage'), cctx = covCanvas.getContext('2d');
-  let worker = null, busy = false, mode = 'loading';   // loading | idle | outline | tracking
+  let worker = null, busy = false, mode = 'loading', frozen = null, frozenAt = 0;   // frozen: still picture shown while the outline is being fixed   // loading | idle | outline | tracking
   let lastRes = null, outline = null, drag = -1, frameW = 0, frameH = 0, fpsT = [], foundUntil = 0, searchSince = 0;
   let source = null;  // {kind:'camera'} or harness
   const harness = qs.get('harness');
@@ -1728,11 +1737,11 @@ let lastRgba = null;
     }
     else if (m.type === 'outline') {
       busy = false;
-      if (!m.ok) { setMsg("Couldn't find a page there. Click in the middle of the page."); mode = 'idle'; return; }
+      if (!m.ok) { unfreeze(); setMsg("Couldn't find a page there. Click in the middle of the page."); mode = 'idle'; return; }
       outline = { quad: m.quad, aspect: m.aspect, partial: m.partial, name: m.paperName };
       mode = 'outline'; $('startBtn').hidden = false; $('cancelBtn').hidden = false;
-      setMsg(m.partial ? 'Part of the page seems cut off. Show the whole page and click again, or drag the corners, then press Start.'
-        : 'Is the outline right? Drag the corners if not, then press Start.');
+      setMsg(m.partial ? 'Part of the page seems cut off. Press Cancel, show the whole page and click it again, or drag the corners, then press Start.'
+        : 'The picture is paused so you can check the outline. Drag the corners onto the page\'s corners if needed, then press Start. The page can move meanwhile: after Start the scanner finds it again.');
       if (window.__outlineResolve) window.__outlineResolve(m);
     }
     else if (m.type === 'result') {
@@ -1801,7 +1810,15 @@ let lastRgba = null;
     vctx.drawImage(src, r.ox, r.oy, frameW * r.s, frameH * r.s);
     if (mode === 'outline' && outline) drawOutline();
     if (mode === 'tracking' && lastRes && lastRes.Hfull) drawTracking(lastRes);
+    if (src === frozen) {   // label so nobody thinks the camera froze
+      const fs = Math.round(15 * devicePixelRatio); vctx.font = `600 ${fs}px system-ui, sans-serif`;
+      const t = 'Paused picture: fix the corners, then press Start';
+      const tw = vctx.measureText(t).width; vctx.fillStyle = 'rgba(0,0,0,0.65)';
+      vctx.fillRect(r.ox + 10 * devicePixelRatio, r.oy + 10 * devicePixelRatio, tw + 20 * devicePixelRatio, fs + 14 * devicePixelRatio);
+      vctx.fillStyle = '#fff'; vctx.fillText(t, r.ox + 20 * devicePixelRatio, r.oy + 10 * devicePixelRatio + fs + 2 * devicePixelRatio);
+    }
   }
+  function unfreeze() { if (frozen) { frozen.close(); frozen = null; } }
   function drawOutline() {
     const q = outline.quad;
     vctx.lineWidth = 3; vctx.strokeStyle = '#ffd400'; vctx.beginPath();
@@ -1855,7 +1872,7 @@ let lastRgba = null;
   async function loop() {
     if (source && source.kind === 'camera' && video.readyState >= 2) {
       frameW = video.videoWidth; frameH = video.videoHeight;
-      drawFrame(video);
+      drawFrame(frozen || video);
       if (mode === 'tracking' && !busy) {
         busy = true;
         const bm = await createImageBitmap(video);
@@ -1882,11 +1899,13 @@ let lastRgba = null;
     if (fx < 0 || fy < 0 || fx > frameW || fy > frameH) return;
     busy = true; setMsg('Finding the page…');
     const bm = await createImageBitmap(video);
+    unfreeze(); frozen = await createImageBitmap(bm); frozenAt = performance.now();   // hold this exact picture on screen while the outline is fixed
     worker.postMessage({ type: 'outline', bitmap: bm, x: fx, y: fy }, [bm]);
   });
   window.__clickFrame = async (fx, fy) => {   // test hook: same as clicking the page at frame coords
     if (mode !== 'idle' || busy || !worker) return false;
     busy = true; const bm = await createImageBitmap(video);
+    unfreeze(); frozen = await createImageBitmap(bm); frozenAt = performance.now();
     worker.postMessage({ type: 'outline', bitmap: bm, x: fx, y: fy }, [bm]); return true;
   };
   view.addEventListener('pointermove', (ev) => {
@@ -1897,12 +1916,13 @@ let lastRgba = null;
   view.addEventListener('pointerup', () => { drag = -1; });
   $('startBtn').onclick = () => {
     if (mode !== 'outline') return;
-    mode = 'tracking'; busy = true; $('startBtn').hidden = true; $('cancelBtn').hidden = true;
+    const pausedMs = frozen ? performance.now() - frozenAt : 0;
+    mode = 'tracking'; busy = true; $('startBtn').hidden = true; $('cancelBtn').hidden = true; unfreeze();
     setMsg('Locked. Move the page slowly; bring it closer to capture detail.');
-    worker.postMessage({ type: 'start', quad: outline.quad, aspect: outline.aspect });
+    worker.postMessage({ type: 'start', quad: outline.quad, aspect: outline.aspect, pausedMs });
   };
-  $('cancelBtn').onclick = () => { mode = 'idle'; outline = null; $('startBtn').hidden = true; $('cancelBtn').hidden = true; setMsg('Hold the page upright with the whole page in view, then click it.'); };
-  $('newBtn').onclick = () => { mode = 'idle'; outline = null; lastRes = null; worker.postMessage({ type: 'reset' }); $('startBtn').hidden = true; $('cancelBtn').hidden = true; cctx.clearRect(0, 0, covCanvas.width, covCanvas.height); $('covText').textContent = ''; setMsg('Hold the page upright with the whole page in view, then click it.'); };
+  $('cancelBtn').onclick = () => { mode = 'idle'; outline = null; unfreeze(); $('startBtn').hidden = true; $('cancelBtn').hidden = true; setMsg('Hold the page upright with the whole page in view, then click it.'); };
+  $('newBtn').onclick = () => { mode = 'idle'; outline = null; lastRes = null; unfreeze(); worker.postMessage({ type: 'reset' }); $('startBtn').hidden = true; $('cancelBtn').hidden = true; cctx.clearRect(0, 0, covCanvas.width, covCanvas.height); $('covText').textContent = ''; setMsg('Hold the page upright with the whole page in view, then click it.'); };
   $('doneBtn').onclick = () => { if (mode === 'tracking') { worker.postMessage({ type: 'memory', w: 220, full: true }); setMsg('Saved a preview of the page memory. (The full-resolution stitched scan comes in a later version.)'); } };
   let rec = null, chunks = [];
   $('recBtn').onclick = () => {
@@ -1927,7 +1947,7 @@ let lastRgba = null;
     window.__outline = o;
     const res0P = new Promise(r => window.__resultResolve = r);
     mode = 'tracking';
-    worker.postMessage({ type: 'start', quad: o.quad, aspect: o.aspect });
+    worker.postMessage({ type: 'start', quad: o.quad, aspect: o.aspect, pausedMs: Number(qs.get('paused') || 0) });
     window.__results.push(await res0P);
     for (let i = 1; i < list.length; i++) {
       const bm = await createImageBitmap(await (await fetch(harness + list[i])).blob());
